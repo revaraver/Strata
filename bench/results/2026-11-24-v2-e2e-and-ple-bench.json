@@ -1,0 +1,331 @@
+{
+  "time": "2026-11-24 11:38:31",
+  "e2e": {
+    "startup": {
+      "cold_load_s": 38.5,
+      "pid": 1048844,
+      "version": "0.1.66",
+      "device_park_enabled": true,
+      "expert_slots": 16620,
+      "mem": {
+        "commit_gb": 210.45,
+        "commit_limit_gb": 264.87,
+        "phys_used_gb": 105.74,
+        "phys_avail_gb": 86.13
+      },
+      "gpu": {
+        "vram_used_mib": 44678,
+        "vram_free_mib": 3945,
+        "power_w": 71.21,
+        "power_limit_w": 300.0,
+        "temp_c": 42
+      }
+    },
+    "web_l10n": {
+      "ext_zh_status": 200,
+      "ext_zh_has_monitor": true,
+      "monitor_status": 200,
+      "monitor_is_zh": false
+    },
+    "thinking_and_recent": {
+      "config_hot": [
+        "reasoning_effort",
+        "reasoning_budget_tokens"
+      ],
+      "zero_think_content": "42",
+      "zero_think_reasoning_len": 0,
+      "recent_model": "strata_compress",
+      "recent_effort": "none",
+      "recent_reasoning_tokens": 0
+    },
+    "video_form_b": {
+      "used_form_b_sve2": true,
+      "elastic_immediate_unload": true,
+      "turn1_ttft_s": 5.074,
+      "turn1_prompt_tokens": 511,
+      "turn1_answer": "This video displays a static, multi-colored test pattern, similar to a television color bar signal. The pattern is composed of vertical and horizontal blocks of",
+      "turn2_ttft_s": 6.337,
+      "turn2_reused": 0,
+      "turn2_answer": "The bars are vertical."
+    },
+    "device_park": {
+      "pid_before": 1048844,
+      "pid_after_wake": 1048844,
+      "same_pid": true,
+      "park_http": 200,
+      "park_res": {
+        "status": "unloaded",
+        "parked": true,
+        "full": false
+      },
+      "park_s": 7.81,
+      "parked_live_state": "unloaded",
+      "parked_host_bytes_gb": 8.24,
+      "gpu_before_mib": 44548,
+      "gpu_parked_mib": 3508,
+      "gpu_woke_mib": 41408,
+      "mem_before": {
+        "commit_gb": 211.2,
+        "commit_limit_gb": 264.87,
+        "phys_used_gb": 106.48,
+        "phys_avail_gb": 85.39
+      },
+      "mem_parked": {
+        "commit_gb": 178.71,
+        "commit_limit_gb": 264.87,
+        "phys_used_gb": 113.28,
+        "phys_avail_gb": 78.59
+      },
+      "mem_woke": {
+        "commit_gb": 207.54,
+        "commit_limit_gb": 264.87,
+        "phys_used_gb": 105.3,
+        "phys_avail_gb": 86.57
+      },
+      "wake_and_answer_s": 5.13,
+      "prompt_tokens": 10620,
+      "reused_tokens": 10590,
+      "answer": "X99-DELTA"
+    },
+    "full_unload": {
+      "http": 200,
+      "res": {
+        "status": "unloaded",
+        "parked": false,
+        "full": true
+      },
+      "live_state": "unloaded",
+      "parked": false,
+      "gpu_mib": 2793
+    }
+  },
+  "bench": {
+    "ple_direct": {
+      "mem": {
+        "commit_gb": 207.54,
+        "commit_limit_gb": 264.87,
+        "phys_used_gb": 105.39,
+        "phys_avail_gb": 86.48
+      },
+      "gpu_idle": {
+        "vram_used_mib": 41408,
+        "vram_free_mib": 7215,
+        "power_w": 123.53,
+        "power_limit_w": 300.0,
+        "temp_c": 43
+      },
+      "short_c1": {
+        "ttft_s": 0.53,
+        "decode_tps": 114.8,
+        "throughput_tps": 88.8,
+        "avg_w": 222.3,
+        "max_w": 294.1,
+        "max_c": 57,
+        "runs": [
+          {
+            "ttft_s": 0.84,
+            "total_s": 5.898,
+            "gen_s": 5.058,
+            "prompt_tokens": 41,
+            "completion_tokens": 512,
+            "stream_decode_tps": 101.2,
+            "content": "Here is a detailed, numbered technical checklist for optimizing a CUDA matrix multiplication (GEMM) kernel specifically for **Ada Lovelace architecture** (e.g., RTX 4090, RTX 4080, L40S, H100 variants).\n\n> **Note:** Ada Lovelace introduces significant changes over Ampere, including:\n> - **4th Gen Tensor Cores** (FP8 support, higher throughput)\n> - **Larger L2 Cache** (up to 96 MB on RTX 4090)\n> - **Improved Asynchronous Copy (TMA)** via `cuda::memcpy_async` and `cp.async`\n> - **Higher SM count** and **higher clock speeds**\n> - **Support for FP8 (E4M3/E5M2)** and **BF16** with higher efficiency\n\n---\n\n### **CUDA Matrix Multiplication Optimization Checklist for Ada Lovelace (Run #1)**\n\n#### **Phase 1: Problem Definition & Baseline**\n1. **Define Matrix Dimensions & Data Types**  \n   Specify `M`, `N`, `K`, and data types (FP32, FP16, BF16, FP8). Ada Lovelace Tensor Cores excel at FP16/BF16/FP8. If precision allows, use FP16/BF16 for 2x–4x speedup over FP32.\n\n2. **Establish a Correct Baseline Kernel**  \n   Implement a naive or cuBLAS reference kernel. Measure baseline performance using `nvprof` or `nsys` to identify bottlenecks (compute-bound vs. memory-bound).\n\n3. **Choose the Right Library vs. Custom Kernel**  \n   For production, prefer **cuBLASLt** or **CUTLASS**. For custom kernels, use **CUTLASS 3.x** (which supports Ada Lovelace TMA and warp-specialized pipelines). If writing from scratch, proceed with steps 4–25.\n\n#### **Phase 2: Memory Hierarchy Optimization**\n4. **Maximize L2 Cache Utilization**  \n   Ada Lovelace has a large L2 cache (up to 96 MB). Use `cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, ...)` to persist frequently accessed tiles in L2. Align matrix strides to L2 cache line boundaries (1",
+            "reasoning": "",
+            "eng_decode_tps": 110.3,
+            "eng_prompt_ms": 265.3,
+            "eng_reused": 0,
+            "eng_hit": 0.97
+          },
+          {
+            "ttft_s": 0.222,
+            "total_s": 5.645,
+            "gen_s": 5.423,
+            "prompt_tokens": 41,
+            "completion_tokens": 512,
+            "stream_decode_tps": 94.4,
+            "content": "Here is a detailed, numbered technical checklist for optimizing a CUDA matrix multiplication (GEMM) kernel specifically for **Ada Lovelace architecture** (e.g., RTX 4090, RTX 4080, L40S). This architecture introduces significant changes compared to Ampere, particularly regarding Tensor Core capabilities (FP8, BF16, TF32), memory hierarchy, and scheduling.\n\n### **Phase 1: Problem Definition & Baseline**\n\n1. **Define Precision Requirements**: Determine if FP32, TF32, BF16, FP16, or FP8 is acceptable. Ada Lovelace Tensor Cores natively support **FP8 (E4M3/E5M2)** and **BF16**, offering 2x–4x throughput over FP32. If accuracy allows, switch to lower precision.\n2. **Establish Baseline with cuBLAS**: Run `cublasSgemm` (FP32) or `cublasLtMatmul` (mixed precision) to establish a performance ceiling. Your custom kernel should aim to match or exceed this for specific shapes.\n3. **Profile with Nsight Compute**: Use `ncu` to identify bottlenecks. Key metrics: `sm__throughput.avg.pct_of_peak_sustained_elapsed`, `dram__throughput.avg.pct_of_peak_sustained_elapsed`, and `l1tex__throughput.avg.pct_of_peak_sustained_elapsed`.\n4. **Check Occupancy & Register Pressure**: Ensure the kernel does not exceed 64 registers per thread (or 128 for high occupancy). Ada Lovelace has 64K registers per SM; high register usage reduces occupancy and hides latency poorly.\n\n### **Phase 2: Memory Hierarchy Optimization**\n\n5. **Use Asynchronous Copy (cp.async)**: Replace `__ldg()` with `cp.async` (available since Ampere, critical for Ada) to overlap global memory loads with computation. Use `cp.async.commit_group` and `cp.async.wait_group` to pipeline data movement.\n6. **Optimize Shared Memory Layout**: Use **swizzling** (XOR-based bank conflict avoidance) for shared memory tiles. Ada Lovelace has 128KB of unified L1/shared memory per SM. Configure `cudaFuncSetAttribute` to maximize shared memory carveout (e.g., 100KB",
+            "reasoning": "",
+            "eng_decode_tps": 119.2,
+            "eng_prompt_ms": 204.7,
+            "eng_reused": 0,
+            "eng_hit": 0.985
+          }
+        ]
+      },
+      "ctx10k_c1": {
+        "prompt_tokens": 10360,
+        "reused": 0,
+        "ttft_s": 2.76,
+        "prefill_tps": 4189,
+        "decode_tps": 119.4,
+        "throughput_tps": 75.5,
+        "hit_rate": 0.985,
+        "avg_w": 248.0,
+        "max_w": 300.3,
+        "max_c": 60
+      },
+      "short_c4": {
+        "wall_s": 11.36,
+        "total_tokens": 1432,
+        "total_throughput_tps": 126.0,
+        "avg_ttft_s": 3.38,
+        "avg_stream_tps": 80.5,
+        "avg_w": 259.4,
+        "max_w": 296.3,
+        "max_c": 60
+      }
+    },
+    "ple_mmap": {
+      "cold_load_s": 35.3,
+      "mem": {
+        "commit_gb": 209.65,
+        "commit_limit_gb": 264.87,
+        "phys_used_gb": 103.67,
+        "phys_avail_gb": 88.2
+      },
+      "gpu_idle": {
+        "vram_used_mib": 44578,
+        "vram_free_mib": 4045,
+        "power_w": 58.29,
+        "power_limit_w": 300.0,
+        "temp_c": 39
+      },
+      "short_c1": {
+        "ttft_s": 0.21,
+        "decode_tps": 144.9,
+        "throughput_tps": 137.1,
+        "avg_w": 254.8,
+        "max_w": 299.8,
+        "max_c": 57,
+        "runs": [
+          {
+            "ttft_s": 0.241,
+            "total_s": 3.926,
+            "gen_s": 3.685,
+            "prompt_tokens": 41,
+            "completion_tokens": 512,
+            "stream_decode_tps": 138.9,
+            "content": "Here is a detailed, numbered technical checklist for optimizing a CUDA matrix multiplication (GEMM) kernel specifically for **Ada Lovelace architecture** (e.g., RTX 4090, RTX 4080, L40, L40S).\n\nAda Lovelace introduces significant changes compared to Ampere, including:\n- **4th Gen Tensor Cores** (FP8 support, improved FP16/BF16 throughput).\n- **Larger L2 Cache** (up to 96MB on RTX 4090).\n- **Improved Asynchronous Copy (TMA)** via `cuda::memcpy_async` and `cp.async.bulk`.\n- **Higher SM count** and **higher clock speeds**.\n- **Support for FP8 (E4M3/E5M2)** and **FP16/BF16** with higher throughput.\n\n---\n\n### **CUDA Matrix Multiplication Optimization Checklist for Ada Lovelace (Run #1)**\n\n#### **Phase 1: Problem Definition & Baseline**\n1. **Define Matrix Dimensions and Data Types**  \n   - Specify `M`, `N`, `K` dimensions.  \n   - Choose data types: FP32, FP16, BF16, or FP8 (E4M3/E5M2). Ada Lovelace Tensor Cores excel at FP16/BF16/FP8.  \n   - Determine if matrices are row-major or column-major.\n\n2. **Establish a Correct Baseline Kernel**  \n   - Implement a naive `C = A × B` kernel using global memory only.  \n   - Verify correctness against a CPU reference or cuBLAS.  \n   - Measure baseline performance (GFLOPS) using `nvprof` or `nsys`.\n\n3. **Profile Baseline with Nsight Systems**  \n   - Identify bottlenecks: memory bandwidth, compute utilization, or occupancy.  \n   - Check for memory coalescing issues and bank conflicts.\n\n#### **Phase 2: Memory Hierarchy Optimization**\n4. **Implement Shared Memory Tiling**  \n   - Divide matrices into tiles (e.g., 32×32 or 64×64) that fit in shared memory.  \n   - Load tiles from global memory into shared memory using coalesced access.  \n   - Use `__syncthreads()` to synchronize tile loads.\n\n5. **Opt",
+            "reasoning": "",
+            "eng_decode_tps": 138.6,
+            "eng_prompt_ms": 213.1,
+            "eng_reused": 0,
+            "eng_hit": 0.98
+          },
+          {
+            "ttft_s": 0.185,
+            "total_s": 3.562,
+            "gen_s": 3.377,
+            "prompt_tokens": 41,
+            "completion_tokens": 512,
+            "stream_decode_tps": 151.6,
+            "content": "Here is a detailed, numbered technical checklist for optimizing a CUDA matrix multiplication (GEMM) kernel specifically for **Ada Lovelace architecture** (e.g., RTX 4090, RTX 4080, L40S). This architecture introduces significant changes compared to Ampere, particularly regarding Tensor Core capabilities (FP8/FP16/BF16), L2 cache behavior, and asynchronous copy mechanisms.\n\n### **Phase 1: Problem Definition & Baseline**\n\n1. **Define Precision Requirements**: Determine if FP32, TF32, BF16, FP16, or FP8 is acceptable. Ada Lovelace Tensor Cores support **FP8 (E4M3/E5M2)** with significantly higher throughput than FP16/BF16. If numerical stability allows, target FP8 or BF16 for maximum performance.\n2. **Establish Baseline with cuBLAS**: Run `cublasSgemm` (FP32) or `cublasLtMatmul` (FP16/BF16/FP8) to establish a performance ceiling. Your custom kernel should aim to match or exceed this for specific shapes.\n3. **Profile with Nsight Compute**: Use `ncu` to identify bottlenecks. Key metrics to check: `sm__throughput.avg.pct_of_peak_sustained_elapsed`, `l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum`, and `tensor_pipe__inst_executed.sum`.\n4. **Determine Matrix Dimensions & Layout**: Confirm if matrices are row-major (C-style) or column-major (Fortran-style). Ada Lovelace Tensor Cores require specific data layouts (e.g., `m16n8k16` for FP16, `m16n8k32` for FP8). Plan for transposition if necessary.\n\n### **Phase 2: Memory Hierarchy Optimization**\n\n5. **Utilize Asynchronous Copy (cp.async)**: Replace synchronous `__ldg()` loads with `cp.async` instructions. Ada Lovelace supports `cp.async` with 16-byte, 32-byte, and 64-byte transfers. This hides global memory latency by overlapping data transfer with computation.\n6. **Implement Double Buffering in Shared Memory**: Allocate two shared memory buffers. While one buffer is being used for computation, the other is being filled",
+            "reasoning": "",
+            "eng_decode_tps": 151.2,
+            "eng_prompt_ms": 168.7,
+            "eng_reused": 0,
+            "eng_hit": 0.991
+          }
+        ]
+      },
+      "ctx10k_c1": {
+        "prompt_tokens": 10720,
+        "reused": 0,
+        "ttft_s": 5.1,
+        "prefill_tps": 2971,
+        "decode_tps": 129.1,
+        "throughput_tps": 61.2,
+        "hit_rate": 0.99,
+        "avg_w": 228.5,
+        "max_w": 298.7,
+        "max_c": 59
+      },
+      "short_c4": {
+        "wall_s": 12.51,
+        "total_tokens": 1910,
+        "total_throughput_tps": 152.6,
+        "avg_ttft_s": 3.65,
+        "avg_stream_tps": 81.9,
+        "avg_w": 275.7,
+        "max_w": 299.1,
+        "max_c": 59
+      }
+    },
+    "ple_ram": {
+      "cold_load_s": 81.25,
+      "mem": {
+        "commit_gb": 236.89,
+        "commit_limit_gb": 264.87,
+        "phys_used_gb": 130.73,
+        "phys_avail_gb": 61.14
+      },
+      "gpu_idle": {
+        "vram_used_mib": 44796,
+        "vram_free_mib": 3827,
+        "power_w": 45.18,
+        "power_limit_w": 300.0,
+        "temp_c": 36
+      },
+      "short_c1": {
+        "ttft_s": 0.17,
+        "decode_tps": 158.9,
+        "throughput_tps": 150.8,
+        "avg_w": 262.0,
+        "max_w": 300.9,
+        "max_c": 55,
+        "runs": [
+          {
+            "ttft_s": 0.171,
+            "total_s": 3.349,
+            "gen_s": 3.178,
+            "prompt_tokens": 41,
+            "completion_tokens": 512,
+            "stream_decode_tps": 161.1,
+            "content": "Here is a detailed, numbered technical checklist for optimizing a CUDA matrix multiplication (GEMM) kernel specifically for **Ada Lovelace architecture** (e.g., RTX 4090, RTX 4080, L40S, H100 variants).\n\n**Note:** Ada Lovelace introduces significant changes over Ampere, including:\n- **4th Gen Tensor Cores** (FP8 support, improved FP16/BF16 throughput).\n- **Larger L2 Cache** (up to 96MB on RTX 4090).\n- **Improved Asynchronous Copy (TMA)** via `cuda::memcpy_async` and `cp.async.bulk`.\n- **Higher SM count** and **higher clock speeds**.\n- **Support for FP8 (E4M3/E5M2)** in Tensor Cores.\n\n---\n\n### **CUDA Matrix Multiplication Optimization Checklist for Ada Lovelace (Run #1)**\n\n#### **Phase 1: Problem Definition & Baseline**\n1. **Define Matrix Dimensions & Data Types**:  \n   Specify `M`, `N`, `K` dimensions and data types (FP32, FP16, BF16, FP8). For Ada, prioritize **FP16/BF16** for maximum Tensor Core throughput, or **FP8** if precision allows.\n\n2. **Establish a Naive Baseline Kernel**:  \n   Implement a simple `C = A * B` kernel with no tiling, using global memory directly. Measure baseline performance (GFLOPS) using `nvprof` or `nsys`.\n\n3. **Verify Memory Layout**:  \n   Ensure matrices are stored in **row-major** (C-style) or **column-major** (Fortran-style) consistently. For CUDA, **row-major** is often easier to coalesce if you transpose B. Confirm alignment to 128-byte boundaries for optimal L2 cache line utilization.\n\n#### **Phase 2: Memory Hierarchy Optimization**\n4. **Implement Shared Memory Tiling**:  \n   Replace global memory accesses with **shared memory tiles**. Choose tile sizes (e.g., `128x128` or `256x128`) that fit within Ada’s **100KB+ shared memory per SM** (configurable via `cudaFuncSetAttribute`).\n\n5. **Optimize Shared Memory Bank Conflicts**:  \n   Pad",
+            "reasoning": "",
+            "eng_decode_tps": 160.6,
+            "eng_prompt_ms": 143.6,
+            "eng_reused": 0,
+            "eng_hit": 0.981
+          },
+          {
+            "ttft_s": 0.173,
+            "total_s": 3.445,
+            "gen_s": 3.272,
+            "prompt_tokens": 41,
+            "completion_tokens": 512,
+            "stream_decode_tps": 156.5,
+            "content": "Here is a detailed, numbered technical checklist for optimizing a CUDA matrix multiplication (GEMM) kernel specifically for **Ada Lovelace architecture** (e.g., RTX 4090, RTX 4080, L40S, H100 variants). This checklist assumes you are moving from a naive implementation to a high-performance, tensor-core-accelerated solution.\n\n### **Phase 1: Architecture & Data Layout Preparation**\n\n1. **Enable Tensor Core Usage via `mma.sync` or `wmma`**  \n   Ada Lovelace’s 4th-gen Tensor Cores require explicit use of Matrix Multiply-Accumulate (MMA) instructions. Replace scalar FMA loops with `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (for FP16 inputs/FP32 accum) or equivalent BF16/TF32 variants. Ensure warp-level synchronization is correctly handled.\n\n2. **Adopt a Tiled Shared Memory Strategy**  \n   Divide the global matrix into tiles (e.g., 128×128 or 256×128) that fit within the 100KB+ shared memory per SM on Ada. Use double-buffering (ping-pong) in shared memory to overlap global memory loads with tensor core computations.\n\n3. **Implement Asynchronous Global-to-Shared Memory Copies (`cp.async`)**  \n   Use `cuda::memcpy_async` or PTX `cp.async.cg.shared.global` to bypass the L1 cache and load data directly into shared memory. This reduces register pressure and hides global memory latency, which is critical for Ada’s high memory bandwidth.\n\n4. **Optimize Global Memory Access Patterns for Coalescing**  \n   Ensure that threads within a warp access contiguous memory addresses. For column-major matrices, transpose the data layout or use swizzled shared memory layouts to avoid bank conflicts and ensure 128-byte transaction efficiency.\n\n5. **Apply Shared Memory Swizzling to Eliminate Bank Conflicts**  \n   When loading tiles into shared memory, apply a swizzle pattern (e.g., XOR-based) to distribute accesses across all 32 banks. This prevents serialization during the `ldmatrix` instruction phase, which is essential for feeding Tensor Cores efficiently.\n\n6. **Use `ldmatrix` Instructions for Efficient Shared-to-Register Loads**  \n   Replace manual shared memory",
+            "reasoning": "",
+            "eng_decode_tps": 157.3,
+            "eng_prompt_ms": 146.7,
+            "eng_reused": 0,
+            "eng_hit": 0.99
+          }
+        ]
+      },
+      "ctx10k_c1": {
+        "prompt_tokens": 10720,
+        "reused": 0,
+        "ttft_s": 2.52,
+        "prefill_tps": 4322,
+        "decode_tps": 144.4,
+        "throughput_tps": 84.6,
+        "hit_rate": 0.99,
+        "avg_w": 282.1,
+        "max_w": 310.7,
+        "max_c": 59
+      },
+      "short_c4": {
+        "wall_s": 9.05,
+        "total_tokens": 1455,
+        "total_throughput_tps": 160.7,
+        "avg_ttft_s": 2.47,
+        "avg_stream_tps": 92.7,
+        "avg_w": 272.0,
+        "max_w": 300.0,
+        "max_c": 58
+      }
+    }
+  }
+}

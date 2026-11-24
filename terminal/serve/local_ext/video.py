@@ -191,7 +191,9 @@ def native_parts(src: str, item: dict, vcfg: dict | None, log=None) -> tuple[lis
     Adjacent frame pairs fuse via v.patch_embd.weight + .1 into SVE2 with true 3D (t, h, w) M-RoPE positions."""
     paths, stats = frames(src, item, vcfg, log)
     manifest = Path(paths[0]).parent / "frames.txt"
-    manifest.write_text("\n".join(paths) + "\n", encoding="utf-8")
+    body = "\n".join(paths) + "\n"
+    if not manifest.is_file() or manifest.read_text(encoding="utf-8") != body:
+        manifest.write_text(body, encoding="utf-8")
     dur, n, fps, per = stats["duration_s"], len(paths), stats["fps"], stats["tokens_per_frame"]
     est = -(-n // 2) * per
     header = (f"[video: {dur:.0f} s, {n} frames at {fps:.2f} fps; temporal positions are carried by "
