@@ -5832,6 +5832,7 @@ class Service:
             self.model_arch, thinking,
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
+        orig_req = sampling if isinstance(sampling, dict) else {}  # [local_ext] pre-merge request for thinking_effort meta
         defaults = {**card, **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
@@ -6343,7 +6344,7 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
-                            req_meta = self._request_thinking_meta(sampling, thinking, budget)  # [local_ext]
+                            req_meta = self._request_thinking_meta(orig_req, thinking, budget)  # [local_ext]
                             self.history.append({
                                 "id": request_id,
                                 **req_meta,

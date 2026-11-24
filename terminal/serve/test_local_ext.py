@@ -519,6 +519,31 @@ class TestThinkingHotApplyAndHistoryMeta(unittest.TestCase):
                 self.assertEqual(last["model"], "p_off")
                 self.assertEqual(last["thinking_effort"], "none")
                 self.assertEqual(last["reasoning_tokens"], 0)
+
+                # Regression: Responses API request with reasoning.effort=low must record "low"
+                # even when /settings shared default has reasoning_effort="high"
+                svc.shared = {"reasoning_effort": "high"}
+                svc.set_model_profiles([
+                    {"name": "p_off", "thinking": "off"},
+                    {"name": "strata_4096", "thinking": "inherit", "reasoning_effort": "auto", "reasoning_budget_tokens": 4096},
+                ])
+                resp_req = urllib.request.Request(
+                    f"{base}/v1/responses",
+                    data=json.dumps({
+                        "model": "strata_4096",
+                        "input": "hi",
+                        "reasoning": {"effort": "low"},
+                        "stream": False,
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(resp_req, timeout=5) as r:
+                    json.loads(r.read())
+                with urllib.request.urlopen(f"{base}/metrics", timeout=2) as r:
+                    reqs2 = json.loads(r.read())["requests"]
+                h_low = next(x for x in reqs2 if x.get("model") == "strata_4096")
+                self.assertEqual(h_low["thinking_effort"], "low")
+                self.assertEqual(h_low["thinking_budget"], 4096)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
