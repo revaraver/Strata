@@ -212,6 +212,13 @@
           <label for="vf-mid-mib">中占用 MiB</label><input class="st-input" id="vf-mid-mib" type="number" min="0" step="256">
           <label for="vf-zero-mib">低占用 MiB</label><input class="st-input" id="vf-zero-mib" type="number" min="0" step="256">
         </div>
+        <div class="vf-vision-row" id="vf-vision-row" hidden>
+          <span class="muted small">视觉热切换</span>
+          <div class="vf-vision-btns">
+            <button class="st-btn st-btn--secondary" id="vf-vis-0" type="button" title="每次编码完立刻卸载视觉模型（重启默认）">用完即卸</button>
+            <button class="st-btn st-btn--secondary" id="vf-vis-120" type="button" title="临时热切为 120 秒空闲再卸，适合连发多图（不改配置文件默认值）">常驻 120s</button>
+          </div>
+        </div>
         <div class="vf-facts" id="vf-facts"></div>
         <div class="vf-note" id="vf-note"></div>
         <a class="vf-link" id="vf-rt-link" href="http://127.0.0.1:8097/" target="_blank" rel="noopener noreferrer" hidden>打开推理翻译监视面板 ↗</a>
@@ -251,6 +258,22 @@
     card.querySelector("#vf-zero").onclick = () => postVramAction("v1/vram", { reserve_mib: toReserve(VF.zero) });
     card.querySelector("#vf-unload").onclick = () => postVramAction("unload", {});
     card.querySelector("#vf-unload-full").onclick = () => postVramAction("unload?full=1", {});
+    const setVisionIdle = async (sec) => {
+      try {
+        const r = await fetch("v1/vision/idle", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ idle_s: sec }) });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          notify("error", "视觉策略切换失败", (j.error && j.error.message) || `HTTP ${r.status}`);
+        } else {
+          notify("success", sec <= 0 ? "视觉：用完即卸 (0s)" : `视觉：连发常驻 (${sec}s)`,
+            j.unloaded ? "已立即卸载当前空闲视觉模型。" : "已热生效（不覆盖启动默认配置）。");
+        }
+      } catch (err) {
+        notify("error", "无法连接服务", String(err));
+      }
+    };
+    card.querySelector("#vf-vis-0").onclick = () => setVisionIdle(0);
+    card.querySelector("#vf-vis-120").onclick = () => setVisionIdle(120);
     loadPresetsFromServer();
     return card;
   }
@@ -293,6 +316,19 @@
     const freeMib = hw.gpu_mem_total != null && hw.gpu_mem_used != null
       ? (hw.gpu_mem_total - hw.gpu_mem_used) / (1024 * 1024)
       : (v.vram_free_mib ?? eng.vram_free_mib);
+    const visRow = card.querySelector("#vf-vision-row");
+    const visElastic = Boolean(eng.vision_elastic);
+    const visIdle = eng.vision_elastic_idle_s;
+    if (visRow) {
+      visRow.hidden = !visElastic;
+      if (visElastic) {
+        const b0 = card.querySelector("#vf-vis-0");
+        const b120 = card.querySelector("#vf-vis-120");
+        if (b0) b0.dataset.on = visIdle != null && visIdle <= 0 ? "1" : "0";
+        if (b120) b120.dataset.on = visIdle != null && visIdle > 0 ? "1" : "0";
+      }
+    }
+
     const dp = eng.device_park || {};
     const rows = [
       ["空闲显存", gb(freeMib)],
@@ -300,6 +336,7 @@
       ["当前预留", r != null ? `${fmtNum(r)} MiB` : null],
       ["整卡占用", hw.gpu_mem_used != null ? gb(hw.gpu_mem_used / (1024 * 1024)) : null],
       ["Strata 占用", hw.gpu_strata_used != null ? gb(hw.gpu_strata_used) : null],
+      ["视觉模型", visElastic ? `${eng.vision_alive ? "已加载" : "待命"} (${visIdle <= 0 ? "用完即卸" : `${Math.round(visIdle)}s`})` : null],
       ["休眠快照", parked && dp.host_bytes ? `${fmtNum(dp.host_bytes / 1073741824, 2)} GB` : null],
       ["推理翻译", m.reasoning_translation ? (m.reasoning_translation.enabled ? `开启 (${m.reasoning_translation.backend})` : "关闭") : null],
     ].filter(([, val]) => val != null);

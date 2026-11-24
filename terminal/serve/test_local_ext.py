@@ -394,6 +394,84 @@ class TestElasticVisionUnload(unittest.TestCase):
         self.assertFalse(svc.vision_held)
         self.assertEqual(vram_calls, [0])
 
+    def test_vision_idle_runtime_and_config_hot_switch(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "strata-vis.json"
+            cfg_path.write_text(json.dumps({
+                "model_name": "mock-vis",
+                "vision": {"exe": "x", "mmproj": "m", "model": "g", "gpu": True, "elastic": True, "elastic_idle_s": 0},
+            }), encoding="utf-8")
+
+            tok = server.ByteTokenizer()
+            tpl = server.ChatTemplate(server.ROOT / "serve" / "chat_template.jinja")
+            svc = server.Service(server.MockEngine(tok, ["ok"]), tok, tpl, model_name="mock-vis")
+            svc.config_path = str(cfg_path)
+
+            class FakeVision:
+                elastic = True
+                elastic_mib = 2048
+                elastic_idle_s = 0.0
+                _alive = False
+                unload_count = 0
+
+                def alive(self):
+                    return self._alive
+
+                def unload(self):
+                    self._alive = False
+                    self.unload_count += 1
+
+            svc.vision = FakeVision()
+            httpd = server.serve(svc, host="127.0.0.1", port=0)
+            port = httpd.server_address[1]
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # 1. Runtime hot-switch to 120s via POST /v1/vision/idle (does NOT alter config file's 0 default)
+                req = urllib.request.Request(
+                    f"{base}/v1/vision/idle",
+                    data=json.dumps({"idle_s": 120}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    res = json.loads(r.read())
+                self.assertEqual(res["elastic_idle_s"], 120.0)
+                self.assertEqual(svc.vision.elastic_idle_s, 120.0)
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["vision"]["elastic_idle_s"], 0)
+
+                # 2. Metrics reflects updated runtime idle_s
+                with urllib.request.urlopen(f"{base}/metrics", timeout=2) as r:
+                    m = json.loads(r.read())
+                self.assertTrue(m["engine"]["vision_elastic"])
+                self.assertEqual(m["engine"]["vision_elastic_idle_s"], 120.0)
+
+                # 3. Switching back to 0 while encoder is alive unloads it immediately
+                svc.vision._alive = True
+                req2 = urllib.request.Request(
+                    f"{base}/v1/vision/idle",
+                    data=json.dumps({"idle_s": 0}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req2, timeout=2) as r:
+                    res2 = json.loads(r.read())
+                self.assertEqual(res2["elastic_idle_s"], 0.0)
+                self.assertTrue(res2["unloaded"])
+                self.assertEqual(svc.vision.unload_count, 1)
+
+                # 4. Persistent Settings change via POST /config also hot-applies
+                req3 = urllib.request.Request(
+                    f"{base}/config",
+                    data=json.dumps({"set": {"vision.elastic_idle_s": 60}}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req3, timeout=2) as r:
+                    res3 = json.loads(r.read())
+                self.assertIn("vision.elastic_idle_s", res3["hot"])
+                self.assertEqual(svc.vision.elastic_idle_s, 60.0)
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["vision"]["elastic_idle_s"], 60)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
 
 class TestThinkingHotApplyAndHistoryMeta(unittest.TestCase):
     def test_config_hot_applies_thinking_and_records_history_meta(self):

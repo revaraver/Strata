@@ -77,6 +77,28 @@
 .vram-float .vf-link:hover {
   text-decoration: underline;
 }
+.vram-float .vf-vision-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--st-border);
+}
+.vram-float .vf-vision-btns {
+  display: flex;
+  gap: 4px;
+}
+.vram-float .vf-vision-btns .st-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+  min-height: 26px;
+}
+.vram-float .vf-vision-btns .st-btn[data-on="1"] {
+  border-color: var(--st-accent, #2563eb);
+  color: var(--st-accent, #2563eb);
+  font-weight: 600;
+}
 
 .ext-profiles {
   grid-column: 1 / -1;

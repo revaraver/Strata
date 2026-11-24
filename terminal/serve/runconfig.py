@@ -37,6 +37,8 @@ EDITABLE = [
     ("model_profiles", "profiles",
      "分身模型：共用当前已加载模型的其他名称，每个可单独设置思考开关、思考强度与预算；保存后热生效并同步至共享文件"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
+    ("vision.elastic_idle_s", ("vision", "num>=0"),
+     "Seconds to keep the elastic vision encoder loaded after an image (0 = unload immediately; empty = 120 s; hot-applied)"),
     ("mtp", "bool", "Draft layer (MTP): off starts the engine without it (about 1 GB less graphics memory, slower words per second); "
                     "empty or on: as installed"),
     ("lazy_load", "bool", "Start without loading the model; the first request loads it (text only)"),
@@ -59,8 +61,8 @@ def _arg(cfg: dict, flag: str):
 
 def value_of(cfg: dict, key: str):
     kind = SPEC[key]
-    if isinstance(kind, tuple) and kind[0] == "sampling":
-        s = cfg.get("sampling")
+    if isinstance(kind, tuple) and kind[0] in ("sampling", "vision"):
+        s = cfg.get(kind[0])
         return s.get(key.split(".", 1)[1]) if isinstance(s, dict) else None
     if isinstance(kind, tuple) and kind[0] == "arg":
         return _arg(cfg, kind[1])
@@ -73,7 +75,7 @@ def view(cfg: dict, path: str | Path) -> dict:
     for key, kind, help_ in EDITABLE:
         k = kind[0] if isinstance(kind, tuple) else kind
         out.append({"key": key, "value": value_of(cfg, key), "help": help_,
-                    "kind": "number" if k in ("sampling", "arg", "int>=0", "num>=0") else k,
+                    "kind": "number" if k in ("sampling", "vision", "arg", "int>=0", "num>=0") else k,
                     **({"choices": kind[1]} if k == "enum" else {})})
     return {"file": Path(path).name, "keys": out,
             "note": "Saved to the run config; used from the next start of the model."}
@@ -119,6 +121,11 @@ def check(key: str, v, cfg: dict):
         return _number(key, v)
     if k == "arg":
         return _number(key, v, whole=True)
+    if k == "vision":
+        if not isinstance(cfg.get("vision"), dict):
+            raise ValueError(f"{key}: this model has no vision encoder configured")
+        n = _number(key, v)
+        return int(n) if isinstance(n, float) and n.is_integer() else n
     rule = kind[1]                                     # a sampling key: the server's own rules
     if rule == "num>=0":
         return float(_number(key, v))
@@ -141,17 +148,18 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
         if value_of(new, key) == v:
             continue
         kind = SPEC[key]
-        if isinstance(kind, tuple) and kind[0] == "sampling":
-            s = dict(new.get("sampling") or {}) if isinstance(new.get("sampling"), dict) else {}
+        if isinstance(kind, tuple) and kind[0] in ("sampling", "vision"):
+            sec = kind[0]
+            s = dict(new.get(sec) or {}) if isinstance(new.get(sec), dict) else {}
             sub = key.split(".", 1)[1]
             if v is None:
                 s.pop(sub, None)
             else:
                 s[sub] = v
             if s:
-                new["sampling"] = s
+                new[sec] = s
             else:
-                new.pop("sampling", None)
+                new.pop(sec, None)
         elif isinstance(kind, tuple) and kind[0] == "arg":
             a = list(new.get("args") or [])
             flag = kind[1]

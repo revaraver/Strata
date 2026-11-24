@@ -4713,6 +4713,28 @@ class Service:
         finally:
             self.fifo.release()
 
+    def set_vision_elastic_idle_s(self, value) -> dict:
+        """[local_ext] Hot-switch elastic vision idle timeout (0 = immediate unload; None = 120s)."""
+        v = self.vision
+        if v is None:
+            raise ValueError("this server has no vision encoder configured")
+        if not getattr(v, "elastic", False):
+            raise ValueError("vision.elastic is not enabled on this server")
+        if value is None or value == "":
+            sec = 120.0
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) < 0:
+                raise ValueError(f"idle_s: expected a number >= 0, got {value!r}")
+            sec = float(value)
+        v.elastic_idle_s = sec
+        unloaded = False
+        if sec <= 0 and (self.vision_held or v.alive()):
+            unloaded = self._vision_idle_down(force=True) == "down"
+        label = "0 s (immediate unload)" if sec <= 0 else f"{sec:g} s"
+        print(f"[strata] images: elastic_idle_s hot-applied -> {label}"
+              + ("; idle encoder unloaded now" if unloaded else ""), flush=True)
+        return {"elastic": True, "elastic_idle_s": v.elastic_idle_s, "alive": bool(v.alive()), "unloaded": unloaded}
+
     def start_vision_idle(self):
         v = self.vision
         if not getattr(v, "elastic", False):
@@ -4726,7 +4748,8 @@ class Service:
 
         def loop():
             while True:
-                time.sleep(5.0 if v.elastic_idle_s <= 0 else max(1.0, min(30.0, v.elastic_idle_s / 4)))
+                idle = v.elastic_idle_s
+                time.sleep(5.0 if idle <= 0 else max(1.0, min(5.0, idle / 4)))
                 try:
                     self._vision_idle_down()
                 except Exception as e:                 # tried again at the next turn; the thread keeps running
@@ -5242,6 +5265,9 @@ class Service:
                   "gen": getattr(self.engine, "gen", None),
                   "parked": bool(getattr(self.engine, "parked", False)),
                   "device_park_enabled": bool(getattr(self.engine, "device_park_enabled", False)),
+                  "vision_elastic": bool(getattr(self.vision, "elastic", False)),
+                  "vision_elastic_idle_s": getattr(self.vision, "elastic_idle_s", None) if self.vision else None,
+                  "vision_alive": bool(self.vision.alive()) if self.vision else False,
                   **dict(getattr(self.engine, "info", {}) or {})}
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
@@ -7681,6 +7707,17 @@ def make_handler(svc: Service):
                         return
                     self._json(200, svc.vram_presets.write(req))
                     return
+                if path == "/v1/vision/idle":                # [local_ext] runtime hot-switch for vision.elastic_idle_s
+                    if not self._authorized():
+                        return
+                    raw_idle = req.get("idle_s") if "idle_s" in req else req.get("elastic_idle_s")
+                    try:
+                        res = svc.set_vision_elastic_idle_s(raw_idle)
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, {"status": "ok", **res})
+                    return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
                         return
@@ -7951,7 +7988,11 @@ def make_handler(svc: Service):
                     raw_bud = new.get("reasoning_budget_tokens")
                     svc.reasoning_budget_configured = raw_bud is not None
                     svc.reasoning_budget_tokens = int(raw_bud) if raw_bud is not None else 0
-                hot_keys = [k for k in changed if k in ("aliases", "model_profiles", "reasoning_effort", "reasoning_budget_tokens")]
+                if "vision.elastic_idle_s" in changed and getattr(svc.vision, "elastic", False):
+                    raw_vi = new.get("vision", {}).get("elastic_idle_s") if isinstance(new.get("vision"), dict) else None
+                    svc.set_vision_elastic_idle_s(raw_vi)
+                hot_keys = [k for k in changed if k in ("aliases", "model_profiles", "reasoning_effort",
+                                                        "reasoning_budget_tokens", "vision.elastic_idle_s")]
                 print(f"[strata] the Settings view changed {', '.join(changed)} in {Path(svc.config_path).name} "
                       f"(the earlier file: {bak.name})" + (f"; hot-applied: {', '.join(hot_keys)}" if hot_keys else ""), flush=True)
             else:
