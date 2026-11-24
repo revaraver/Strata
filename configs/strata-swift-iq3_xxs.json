@@ -67,7 +67,7 @@
     "max_tokens": 1024,
     "elastic": true,
     "elastic_mib": 2048,
-    "elastic_idle_s": 120
+    "elastic_idle_s": 0
   },
   "video": {
     "fps": 2.0,

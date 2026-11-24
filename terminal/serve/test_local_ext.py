@@ -288,5 +288,42 @@ class TestLiveMockServerIntegration(unittest.TestCase):
                 httpd.server_close()
 
 
+class TestElasticVisionUnload(unittest.TestCase):
+    def test_elastic_idle_zero_parses_and_unloads_immediately(self):
+        v_zero = server.Vision({"exe": "x", "mmproj": "m", "model": "g", "gpu": True, "elastic": True, "elastic_idle_s": 0}, lazy=True)
+        self.assertEqual(v_zero.elastic_idle_s, 0.0)
+        v_def = server.Vision({"exe": "x", "mmproj": "m", "model": "g", "gpu": True, "elastic": True}, lazy=True)
+        self.assertEqual(v_def.elastic_idle_s, 120.0)
+
+        tok = server.ByteTokenizer()
+        tpl = server.ChatTemplate(server.ROOT / "serve" / "chat_template.jinja")
+        eng = server.MockEngine(tok, ["ok"])
+        vram_calls = []
+        eng.vram = lambda mib: (vram_calls.append(mib) or {"expert_cache_mib": 20000, "expert_cache_full_mib": 30000})
+        svc = server.Service(eng, tok, tpl, model_name="mock-base")
+
+        class FakeVision:
+            elastic = True
+            elastic_mib = 2048
+            elastic_idle_s = 0.0
+            _alive = True
+            unload_count = 0
+
+            def alive(self):
+                return self._alive
+
+            def unload(self):
+                self._alive = False
+                self.unload_count += 1
+
+        svc.vision = FakeVision()
+        svc.vision_held = True
+        res = svc._vision_down_unlocked("right after encoding")
+        self.assertEqual(res, "down")
+        self.assertEqual(svc.vision.unload_count, 1)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vram_calls, [0])
+
+
 if __name__ == "__main__":
     unittest.main()

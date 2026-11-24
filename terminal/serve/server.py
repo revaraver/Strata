@@ -2990,7 +2990,8 @@ class Vision:
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
-        self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        _idle = cfg.get("elastic_idle_s")  # [local_ext] allow 0 = immediate unload after encode
+        self.elastic_idle_s = 120.0 if _idle is None else max(0.0, float(_idle))
         if not lazy and not self.elastic:
             self._start()
 
@@ -4563,6 +4564,25 @@ class Service:
         elif note:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
+    def _vision_down_unlocked(self, reason: str | None = None) -> str:
+        """Stop an elastic encoder and return its VRAM to the expert cache (caller holds self.fifo)."""  # [local_ext]
+        v = self.vision
+        if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
+            return "nothing"
+        v.unload()
+        back = ""
+        if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+            try:
+                out = self.engine.vram(self._engine_reserve())
+                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                        f"{out.get('expert_cache_full_mib')} MiB)")
+            except Exception as e:
+                back = f"; the expert cache did not grow back ({e})"
+        why = reason or f"after {v.elastic_idle_s:g} s without a picture"
+        print(f"[strata] images: the image encoder stopped {why}{back}", flush=True)
+        self.vision_held = False
+        return "down"
+
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
         "down", "busy" (a request holds the turn, or a picture came more recently) or "nothing" (not elastic or not
@@ -4575,17 +4595,7 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            v.unload()
-            back = ""
-            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
-                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
-                        f"{out.get('expert_cache_full_mib')} MiB)")
-            # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
-            print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
-                  flush=True)
-            self.vision_held = False
-            return "down"
+            return self._vision_down_unlocked()
         finally:
             self.fifo.release()
 
@@ -4593,12 +4603,16 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False):
             return
-        print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
-              f"without one", flush=True)
+        if v.elastic_idle_s <= 0:  # [local_ext]
+            print("[strata] images: the image encoder starts on demand and stops immediately after encoding",
+                  flush=True)
+        else:
+            print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
+                  f"without one", flush=True)
 
         def loop():
             while True:
-                time.sleep(max(1.0, min(30.0, v.elastic_idle_s / 4)))
+                time.sleep(5.0 if v.elastic_idle_s <= 0 else max(1.0, min(30.0, v.elastic_idle_s / 4)))
                 try:
                     self._vision_idle_down()
                 except Exception as e:                 # tried again at the next turn; the thread keeps running
@@ -5363,6 +5377,8 @@ class Service:
                 finally:
                     if not cached:  # [local_ext] don't reset elastic vision idle timer on cached history images
                         self.last_image_at = time.time()
+                        if getattr(self.vision, "elastic", False) and getattr(self.vision, "elastic_idle_s", 1.0) <= 0:
+                            self._vision_down_unlocked("right after encoding")
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.

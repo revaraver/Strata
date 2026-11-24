@@ -61,7 +61,7 @@
     "max_tokens": 1024,
     "elastic": true,
     "elastic_mib": 2048,
-    "elastic_idle_s": 120
+    "elastic_idle_s": 0
   },
   "env": {
     "STRATA_PLE_AUTO_RAM": "0",
