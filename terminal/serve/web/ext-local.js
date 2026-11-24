@@ -46,22 +46,22 @@
   function profileRowHtml(p) {
     const name = escHtml(p?.name || "");
     const thinking = p?.thinking || "inherit";
-    const effort = p?.reasoning_effort || "";
+    const effort = p?.reasoning_effort || "auto";
     const budget = p?.reasoning_budget_tokens ?? "";
     const opt = (val, cur, label) => `<option value="${val}"${cur === val ? " selected" : ""}>${label}</option>`;
     return `<div class="ext-profile-row" data-prof-row>
       <input class="st-input" data-pf="name" type="text" value="${name}" placeholder="例如 strata_4096">
       <select class="st-input" data-pf="thinking">
-        ${opt("inherit", thinking, "继承")}
-        ${opt("off", thinking, "关闭思考")}
-        ${opt("on", thinking, "开启思考")}
+        ${opt("inherit", thinking, "跟随外部")}
+        ${opt("off", thinking, "强制关闭")}
+        ${opt("on", thinking, "强制开启")}
       </select>
       <select class="st-input" data-pf="effort">
-        ${opt("", effort, "强度:默认")}
-        ${opt("none", effort, "none")}
-        ${opt("low", effort, "low")}
-        ${opt("medium", effort, "medium")}
-        ${opt("high", effort, "high")}
+        ${opt("auto", effort, "自动(听客户端)")}
+        ${opt("none", effort, "锁定: none")}
+        ${opt("low", effort, "锁定: low")}
+        ${opt("medium", effort, "锁定: medium")}
+        ${opt("high", effort, "锁定: high")}
       </select>
       <input class="st-input" data-pf="budget" type="number" min="0" step="1" value="${escHtml(budget)}" placeholder="预算 tokens">
       <button class="st-btn st-btn--secondary" type="button" data-pf-del>删除</button>
@@ -78,7 +78,7 @@
       <div data-pf-list>${rows}</div>
       <div class="ext-profile-actions">
         <button class="st-btn st-btn--secondary" type="button" data-pf-add>+ 新增分身模型</button>
-        <span class="muted small">保存后热生效，自动同步至共享配置文件</span>
+        <span class="muted small">强度选「自动」时听外部客户端控制并自动通告给 Magpie；选具体档位则由服务端锁定</span>
       </div>
     </div>`;
   }
@@ -89,9 +89,10 @@
     for (const row of rows) {
       const name = row.querySelector('[data-pf="name"]').value.trim();
       if (!name) continue;
-      const item = { name, thinking: row.querySelector('[data-pf="thinking"]').value || "inherit" };
-      const effort = row.querySelector('[data-pf="effort"]').value;
-      if (effort) item.reasoning_effort = effort;
+      const thinking = row.querySelector('[data-pf="thinking"]').value || "inherit";
+      const item = { name, thinking };
+      const effort = row.querySelector('[data-pf="effort"]').value || "auto";
+      if (thinking !== "off" && effort) item.reasoning_effort = effort;
       const bStr = row.querySelector('[data-pf="budget"]').value.trim();
       if (bStr !== "") item.reasoning_budget_tokens = Number(bStr);
       out.push(item);

@@ -76,6 +76,51 @@ class TestProfiles(unittest.TestCase):
         self.assertEqual(r4["reasoning"]["effort"], "medium")
         self.assertEqual(reg.budget_override({"model": "p_med"}), 100)
 
+    def test_auto_effort_and_models_capability_announcement(self):
+        reg = profiles.ProfileRegistry()
+        reg.set([
+            {"name": "strata_compress", "thinking": "off"},
+            {"name": "strata_vision", "thinking": "on", "reasoning_effort": "low", "reasoning_budget_tokens": 2048},
+            {"name": "strata_4096", "thinking": "inherit", "reasoning_effort": "auto", "reasoning_budget_tokens": 4096},
+            {"name": "strata_1", "thinking": "on", "reasoning_effort": "auto", "reasoning_budget_tokens": 1},
+        ], base_model="qwen-base")
+
+        # strata_4096 (inherit + auto): preserves client's effort (including none & high) and keeps budget 4096
+        r_low = reg.apply_request_policy({"model": "strata_4096", "reasoning_effort": "low"}, "openai")
+        self.assertEqual(r_low["reasoning_effort"], "low")
+        r_none = reg.apply_request_policy({"model": "strata_4096", "reasoning_effort": "none"}, "openai")
+        self.assertEqual(r_none["reasoning_effort"], "none")
+        r_resp = reg.apply_request_policy({"model": "strata_4096", "reasoning": {"effort": "high"}}, "responses")
+        self.assertEqual(r_resp["reasoning"]["effort"], "high")
+        self.assertEqual(reg.budget_override({"model": "strata_4096"}), 4096)
+
+        # strata_1 (on + auto): clears client none/off, preserves client low/high, keeps budget 1
+        r1_off = reg.apply_request_policy({"model": "strata_1", "reasoning_effort": "none"}, "openai")
+        self.assertNotIn("reasoning_effort", r1_off)
+        r1_high = reg.apply_request_policy({"model": "strata_1", "reasoning_effort": "high"}, "openai")
+        self.assertEqual(r1_high["reasoning_effort"], "high")
+        self.assertEqual(reg.budget_override({"model": "strata_1"}), 1)
+
+        # strata_vision (locked low): overrides client high
+        rv = reg.apply_request_policy({"model": "strata_vision", "reasoning_effort": "high"}, "openai")
+        self.assertEqual(rv["reasoning_effort"], "low")
+        self.assertEqual(reg.budget_override({"model": "strata_vision"}), 2048)
+
+        # /v1/models capability announcement per profile
+        base_entry = {
+            "id": "qwen-base",
+            "context_length": 262144,
+            "max_output_tokens": 262144,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
+            "supported_reasoning_levels": ["none", "low", "medium", "high"],
+        }
+        entries = {e["id"]: e for e in reg.model_entries(base_entry, "qwen-base")}
+        self.assertNotIn("supported_reasoning_levels", entries["strata_compress"])
+        self.assertNotIn("supported_reasoning_levels", entries["strata_vision"])
+        self.assertEqual(entries["strata_4096"]["supported_reasoning_levels"], ["none", "low", "medium", "high"])
+        self.assertEqual(entries["strata_1"]["supported_reasoning_levels"], ["low", "medium", "high"])
+        self.assertEqual(entries["strata_4096"]["modalities"], {"input": ["text", "image"], "output": ["text"]})
+
 
 class TestVramPanel(unittest.TestCase):
     def test_presets_store_roundtrip_and_validation(self):
@@ -262,12 +307,27 @@ class TestLiveMockServerIntegration(unittest.TestCase):
             port = httpd.server_address[1]
             try:
                 base = f"http://127.0.0.1:{port}"
-                # GET /v1/models lists base + profile
+                # GET /v1/models lists base + profile with auto-announced capabilities
                 with urllib.request.urlopen(f"{base}/v1/models", timeout=2) as r:
                     models = json.loads(r.read())["data"]
-                ids = [m["id"] for m in models]
-                self.assertIn("mock-base", ids)
-                self.assertIn("fast_no_think", ids)
+                by_id = {m["id"]: m for m in models}
+                self.assertIn("mock-base", by_id)
+                self.assertIn("fast_no_think", by_id)
+                self.assertEqual(by_id["mock-base"]["supported_reasoning_levels"], ["none", "low", "medium", "high"])
+                self.assertEqual(by_id["mock-base"]["modalities"], {"input": ["text"], "output": ["text"]})
+                self.assertEqual(by_id["mock-base"]["max_output_tokens"], by_id["mock-base"]["context_length"])
+                self.assertNotIn("supported_reasoning_levels", by_id["fast_no_think"])
+
+                # Family-aware reasoning levels (hy4 & inkling2)
+                svc.set_family("hy4")
+                with urllib.request.urlopen(f"{base}/v1/models", timeout=2) as r:
+                    hy4_base = {m["id"]: m for m in json.loads(r.read())["data"]}["mock-base"]
+                self.assertEqual(hy4_base["supported_reasoning_levels"], ["none", "high", "max"])
+                svc.set_family("inkling2")
+                with urllib.request.urlopen(f"{base}/v1/models", timeout=2) as r:
+                    ink_base = {m["id"]: m for m in json.loads(r.read())["data"]}["mock-base"]
+                self.assertNotIn("supported_reasoning_levels", ink_base)
+                svc.set_family(None)
 
                 # POST + GET /v1/vram_presets
                 req = urllib.request.Request(

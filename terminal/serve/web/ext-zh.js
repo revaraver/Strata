@@ -209,7 +209,7 @@
     "cfg.help.anthropic_thinking": "未显式请求思考的 Anthropic 接口行为：按模型默认思考 (model) 或仅显式请求时思考 (on_request)",
     "cfg.help.effort_position": "非默认思考强度的注入位置：start（默认）或 end（切换强度时尽量保留 KV 缓存）",
     "cfg.help.aliases": "附加模型别名（逗号分隔；保存后热生效）",
-    "cfg.help.model_profiles": "分身模型：共用当前已加载模型的其他名称，每个可单独设置思考开关、思考强度与预算；保存后热生效并同步至共享文件",
+    "cfg.help.model_profiles": "分身模型：共用当前已加载模型的其他名称，可设思考开关、强度（auto = 跟随外部客户端并在 /v1/models 自动通告；选具体档位 = 服务端锁定）与预算；保存后热生效并同步至共享文件",
     "cfg.help.idle_unload_s": "无请求多少秒后自动卸载模型（0 或留空 = 永不自动卸载）",
     "cfg.help.mtp": "MTP 草稿层：关闭可少占约 1 GB 显存但解码变慢；留空或开启按安装默认",
     "cfg.help.lazy_load": "启动时不立即加载模型，收到首个请求后再加载（仅纯文本）",

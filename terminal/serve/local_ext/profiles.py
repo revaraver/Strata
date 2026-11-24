@@ -13,7 +13,7 @@ from pathlib import Path
 from strata_control import atomic as _atomic_mod
 
 THINKING_MODES = ("inherit", "off", "on")
-EFFORT_MODES = ("none", "low", "medium", "high")
+EFFORT_MODES = ("auto", "none", "low", "medium", "high")
 
 
 def clean_model_profiles(profiles, base_model=None, aliases=None) -> list[dict] | None:
@@ -45,7 +45,7 @@ def clean_model_profiles(profiles, base_model=None, aliases=None) -> list[dict] 
         effort = item.get("reasoning_effort")
         if effort not in (None, ""):
             if not isinstance(effort, str) or effort.strip().lower() not in EFFORT_MODES:
-                raise ValueError(f"model_profiles[{i}].reasoning_effort: expected none/low/medium/high; got {effort!r}")
+                raise ValueError(f"model_profiles[{i}].reasoning_effort: expected auto/none/low/medium/high; got {effort!r}")
             prof["reasoning_effort"] = effort.strip().lower()
         budget = item.get("reasoning_budget_tokens")
         if budget not in (None, ""):
@@ -136,7 +136,9 @@ class ProfileRegistry:
         if prof is None:
             return req
         thinking = prof.get("thinking", "inherit")
-        effort = "none" if thinking == "off" else prof.get("reasoning_effort")
+        raw_effort = prof.get("reasoning_effort")
+        locked_effort = None if raw_effort in (None, "", "auto") else raw_effort
+        effort = "none" if thinking == "off" else locked_effort
         if effort is None and thinking != "on":
             return req
         req = dict(req)
@@ -181,7 +183,37 @@ class ProfileRegistry:
                     req["reasoning"] = r2
         return req
 
+    @staticmethod
+    def profile_reasoning_levels(prof: dict, base_efforts) -> list[str]:
+        """Compute `/v1/models` `supported_reasoning_levels` for a profile.
+
+        - Locked off (`thinking == "off"`) or locked effort (`reasoning_effort` not empty/auto):
+          returns `[]` so gateways like Magpie treat it as a fixed-policy model.
+        - External-controlled (`reasoning_effort` empty or `"auto"`):
+          * `thinking == "inherit"` -> full `base_efforts` (e.g. none/low/medium/high)
+          * `thinking == "on"`      -> `base_efforts` without `"none"` (e.g. low/medium/high)
+        """
+        efforts = [str(e) for e in (base_efforts or ())]
+        if not efforts:
+            return []
+        thinking = prof.get("thinking", "inherit")
+        raw_effort = prof.get("reasoning_effort")
+        if thinking == "off" or raw_effort not in (None, "", "auto"):
+            return []
+        if thinking == "on":
+            return [e for e in efforts if e != "none"]
+        return efforts
+
     def model_entries(self, base_entry: dict, base_model: str) -> list[dict]:
         """Expand /v1/models entries for each profile."""
-        return [{**base_entry, "id": name, "profile_of": base_model, "strata_profile": dict(prof)}
-                for name, prof in self._profiles.items()]
+        base_efforts = base_entry.get("supported_reasoning_levels")
+        out: list[dict] = []
+        for name, prof in self._profiles.items():
+            entry = {**base_entry, "id": name, "profile_of": base_model, "strata_profile": dict(prof)}
+            levels = self.profile_reasoning_levels(prof, base_efforts)
+            if levels:
+                entry["supported_reasoning_levels"] = levels
+            else:
+                entry.pop("supported_reasoning_levels", None)
+            out.append(entry)
+        return out

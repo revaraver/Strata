@@ -5061,6 +5061,14 @@ class Service:
                 print(f"[strata] could not save the shared settings: {e}", flush=True)
         return self.shared
 
+    def supported_reasoning_levels(self) -> list[str]:
+        """Reasoning effort levels supported by the active model family for `/v1/models` discovery."""
+        if self.family == "inkling2":
+            return []
+        if self.family == "hy4":
+            return ["none", "high", "max"]
+        return ["none", "low", "medium", "high"]
+
     def effort_default(self) -> str | None:
         """The thinking level of a request that names none: the Chat settings shared with apps first, then the config's
         "reasoning_effort" (#1641).  Every API reads it here (the Responses API did not: 0.1.44.1)."""
@@ -7502,10 +7510,16 @@ def make_handler(svc: Service):
                     ctx = svc.reported_ctx()
                     # the context size under the names other APIs use too (vLLM's max_model_len, OpenRouter's
                     # context_length), so a client that sizes its window from /v1/models reads it
+                    input_mods = ["text", "image"] if svc.has_vision() else ["text"]
                     model = {"id": svc.model, "object": "model", "status": {"value": "loaded"},
-                             "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx, "meta": {"n_ctx": ctx},
-                             "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
+                             "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
+                             "max_output_tokens": ctx, "meta": {"n_ctx": ctx},
+                             "modalities": {"input": input_mods, "output": ["text"]},
+                             "architecture": {"input_modalities": input_mods,
                                               "output_modalities": ["text"]}}
+                    levels = svc.supported_reasoning_levels()
+                    if levels:
+                        model["supported_reasoning_levels"] = levels
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True
@@ -7516,6 +7530,7 @@ def make_handler(svc: Service):
                     data = data if loaded else []
                     if svc.images is not None:            # the image model: POST /v1/images/generations
                         data.append({"id": svc.images.model, "object": "model", "status": {"value": "loaded"},
+                                     "modalities": {"input": ["text"], "output": ["image"]},
                                      "architecture": {"input_modalities": ["text"], "output_modalities": ["image"]}})
                     if path in ("/v1/models", "/models"):
                         self._json(200, {"object": "list", "data": data})
