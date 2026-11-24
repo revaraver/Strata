@@ -94,6 +94,7 @@
   "env": {
     "STRATA_DEVICE_PARK": "1",
     "STRATA_PLE_AUTO_RAM": "1",
+    "STRATA_PLE_BG_LOCK": "1",
     "STRATA_UNBUFFERED_LOAD": "0",
     "STRATA_PREFILL_WARM": "0"
   },

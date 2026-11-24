@@ -18392,11 +18392,16 @@ int main(int argc, char** argv) {
                 else if (parking) {
                     if (!strata::core::park::asleep()) {
                         ple_table.stop_background_warm();
+                        if (ple_table.locked()) {
+                            ple_table.unlock();
+                            strata::core::set_locked_own_file_bytes(0);
+                        }
                         park_current(0);
                         if (vram_command("VRAM 2147483647", e, true)) strata::core::park::release(e);
                     }
                 } else if (strata::core::park::resume(e)) {
-                    vram_command("VRAM" + line.substr(4), e);
+                    if (vram_command("VRAM" + line.substr(4), e) && ple_bg_warm)
+                        ple_table.start_background_warm(ple_bg_lock);
                 }
                 if (!e.empty()) std::printf("ERR %s\n", e.c_str());
                 else {

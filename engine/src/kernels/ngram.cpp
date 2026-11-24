@@ -601,7 +601,8 @@ void PleTable::stop_background_warm() {
 
 void PleTable::start_background_warm(bool lock_pages) {
     stop_background_warm();
-    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr || impl_->faulted.load(std::memory_order_acquire)) return;
+    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return;
+    if (impl_->faulted.load(std::memory_order_acquire) && (!lock_pages || impl_->locked.load(std::memory_order_acquire))) return;
     const uint8_t* base = impl_->data;
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
     if (need == 0) return;
@@ -667,9 +668,10 @@ bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (!impl_->locked || impl_->data == nullptr) return false;
+    if (!impl_->locked.load(std::memory_order_acquire) || impl_->data == nullptr) return false;
     strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
-    impl_->locked = false;
+    impl_->locked.store(false, std::memory_order_release);
+    impl_->faulted.store(false, std::memory_order_release);
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
