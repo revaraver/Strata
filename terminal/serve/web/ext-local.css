@@ -83,19 +83,31 @@
   display: grid;
   gap: 8px;
   margin-top: 4px;
-  padding: 10px;
+  padding: 12px;
   border: 1px solid var(--st-border);
   border-radius: var(--st-radius-md, 10px);
 }
+.ext-profiles [data-pf-list] {
+  display: grid;
+  gap: 8px;
+}
+.ext-profiles .st-input {
+  max-width: none;
+  width: 100%;
+  min-width: 0;
+}
 .ext-profile-row {
   display: grid;
-  grid-template-columns: minmax(120px, 1.4fr) 92px 92px 96px auto;
-  gap: 6px;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(118px, 0.9fr) minmax(156px, 1.15fr) minmax(112px, 0.85fr) auto;
+  gap: 8px;
   align-items: center;
 }
 .ext-profile-head {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--st-muted);
+}
+.ext-profile-head > span {
+  padding-left: 4px;
 }
 .ext-profile-actions {
   display: flex;
