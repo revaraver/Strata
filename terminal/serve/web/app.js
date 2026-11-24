@@ -731,23 +731,37 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const anyHit = requests.some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
   if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+    body.innerHTML = `<tr><td colspan="${anyHit ? 11 : 10}" class="muted">${esc(tr("monitor.noRequests", "No requests yet"))}</td></tr>`;
   } else {
-    const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
-                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
-                   timeout: ["st-badge--queued", "Timeout"]};
+    const badge = {stop: ["", tr("monitor.stDone", "Done")], length: ["", tr("monitor.stMax", "Max tokens")], cancel: ["st-badge--queued", tr("monitor.stStopped", "Stopped")],
+                   disconnect: ["st-badge--queued", tr("monitor.stClosed", "Closed")], error: ["st-badge--error", tr("monitor.stError", "Error")],
+                   timeout: ["st-badge--queued", tr("monitor.stTimeout", "Timeout")]};
+    const effLabel = {none: tr("monitor.effOff", "Off"), off: tr("monitor.effOff", "Off"), low: tr("monitor.effLow", "Low"),
+                      medium: tr("monitor.effMed", "Med"), high: tr("monitor.effHigh", "High"), max: tr("monitor.effMax", "Max")};
     body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
       const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
-      // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
       const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
         (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
-      // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
       const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
       const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
-      return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
-        <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
+      const modelName = r.model || (lastMetrics && lastMetrics.engine && lastMetrics.engine.model) || "–";
+      const effRaw = (r.thinking_effort || "").toLowerCase();
+      const isOff = effRaw === "none" || effRaw === "off";
+      const budStr = !isOff && r.thinking_budget ? `·${kfmt(r.thinking_budget)}` : "";
+      const effText = effRaw ? `${effLabel[effRaw] || effRaw}${budStr}` : "–";
+      const effCls = isOff ? "req-think--off" : (effRaw ? `req-think--${effRaw}` : "");
+      const effTip = effRaw ? `思考强度: ${effRaw}${r.thinking_budget ? `，预算上限: ${fmt(r.thinking_budget)} token` : ""}` : "";
+      const rTok = r.reasoning_tokens;
+      const outTotal = fmt(r.output_tokens);
+      const ansTok = rTok != null && r.output_tokens != null ? Math.max(0, r.output_tokens - rTok) : null;
+      const outTitle = rTok != null ? `总输出 ${outTotal} token（思考 ${fmt(rTok)}${ansTok != null ? ` + 正文 ${fmt(ansTok)}` : ""}）` : "";
+      const thinkPill = rTok == null ? "" : `<span class="req-think-tok${rTok === 0 ? " req-think-tok--zero" : ""}" title="${esc(outTitle)}">思 ${fmt(rTok)}</span>`;
+      return `<tr><td>${esc(t)}</td><td><span class="req-model" title="${esc(modelName)}">${esc(modelName)}</span></td>
+        <td><span class="req-think ${effCls}" title="${esc(effTip)}">${esc(effText)}</span></td>
+        <td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
+        <td class="num">${fmt(r.reused)}</td><td class="num" title="${esc(outTitle)}"><span class="req-out">${outTotal}${thinkPill}</span></td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
         ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
     }).join("");
   }
@@ -1002,7 +1016,7 @@ function markdown(text) {
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
-const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: false,
+const DEFAULTS = {thinking: "high", thinkBudget: "", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: false,
                   chatList: false, chatEdit: false, whileBusy: "wait"};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 function samplingUntouched(s) {
@@ -1456,6 +1470,7 @@ async function generateReply(opts = {}) {
   }
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
+  if (!finishing && settings.thinkBudget !== "" && settings.thinkBudget != null) body.reasoning_budget_tokens = +settings.thinkBudget;
   if (finishing) {                                     // low and fixed: the answer is read off what was worked out (#5508)
     body.temperature = 0.2;
     delete body.top_p; delete body.top_k;
@@ -1689,6 +1704,7 @@ const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function loadDrawer(s = settings) {
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === s.thinking));
+  if ($("s-think-budget")) $("s-think-budget").value = s.thinkBudget ?? "";
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
   $("s-max").value = s.max; $("s-seed").value = s.seed;
   $("s-math").setAttribute("aria-checked", String(!!s.math));
@@ -1707,12 +1723,19 @@ let sharedOn = false;
 async function loadShared() {
   try {
     const r = await fetch("settings", {headers: headers()});
-    if (r.ok) sharedOn = !!(await r.json()).shared;
+    if (r.ok) {
+      const j = await r.json();
+      sharedOn = !!j.shared;
+      if (j.shared && j.defaults && j.defaults.reasoning_budget_tokens != null && $("s-think-budget") && $("s-think-budget").value === "") {
+        $("s-think-budget").value = String(j.defaults.reasoning_budget_tokens);
+      }
+    }
   } catch (e) { /* an older server: the switch just stays off */ }
   $("s-share").setAttribute("aria-checked", String(sharedOn));
 }
 function sharedDefaults(s) {
   const d = {reasoning_effort: s.thinking};
+  if (s.thinkBudget !== "" && s.thinkBudget != null) d.reasoning_budget_tokens = +s.thinkBudget;
   if (!(+s.temperature > 0)) d.temperature = 0;
   else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
   if (s.seed) d.seed = +s.seed;
@@ -1760,7 +1783,8 @@ $("s-apply").onclick = async () => {
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
-  settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  settings = {thinking: segValue("s-thinking") || "high", thinkBudget: $("s-think-budget") ? $("s-think-budget").value.trim() : "",
+              temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),

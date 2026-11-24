@@ -178,9 +178,9 @@
             <button class="st-btn st-btn--secondary" id="req-all" hidden>Show all</button></div>
           <div class="table-wrap" id="req-wrap">
             <table class="st-table">
-              <thead><tr><th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
+              <thead><tr><th>Time</th><th>Model</th><th>Thinking</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num" title="Total output tokens and thinking tokens (0 shown explicitly)">Output</th>
                 <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num">Decode t/s</th><th class="num" id="req-hit" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
-              <tbody id="req-body"><tr><td colspan="9" class="muted">No requests yet</td></tr></tbody>
+              <tbody id="req-body"><tr><td colspan="11" class="muted">No requests yet</td></tr></tbody>
             </table>
           </div>
           <p class="muted req-totals" id="req-totals"></p>
@@ -278,6 +278,10 @@
         <button type="button" role="radio" data-v="none" data-i18n="drawer.off">Off</button><button type="button" role="radio" data-v="low" data-i18n="drawer.low">Low</button>
         <button type="button" role="radio" data-v="medium" data-i18n="drawer.medium">Medium</button><button type="button" role="radio" data-v="high" data-i18n="drawer.high">High</button>
       </div>
+    </div>
+    <div class="st-field">
+      <label class="st-label" for="s-think-budget"><span data-i18n="drawer.thinkBudget">Thinking budget</span> <output data-i18n="drawer.thinkBudgetNote">empty = config default, 0 = no cap</output></label>
+      <input class="st-input" id="s-think-budget" type="number" min="0" step="1" placeholder="Default" data-i18n-placeholder="drawer.thinkBudgetPh">
     </div>
     <div class="st-field">
       <label class="st-label" for="s-temp"><span data-i18n="drawer.temperature">Temperature</span> <output id="o-temp"></output></label>

@@ -4458,6 +4458,8 @@ class Service:
         prof_budget = self.profiles.budget_override(req)  # [local_ext] profile budget wins over client
         if prof_budget is not None:
             value = prof_budget
+        if value is None and "reasoning_budget_tokens" in self.shared:  # [local_ext] shared /settings budget
+            value = self.shared["reasoning_budget_tokens"]
         if value is None:
             value = self.reasoning_budget_tokens
         if isinstance(value, float) and value.is_integer():
@@ -4465,6 +4467,22 @@ class Service:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(f"reasoning_budget_tokens={value!r}: expected a whole number of tokens (0: no budget)")
         return value if value > 0 else None
+
+    def _request_thinking_meta(self, sampling, thinking: bool, budget: int | None) -> dict:  # [local_ext]
+        req = sampling if isinstance(sampling, dict) else {}
+        model = str(req.get("model") or self.model_name or "")
+        if not thinking:
+            effort = "none"
+        else:
+            eff = req.get("reasoning_effort")
+            if not eff and isinstance(req.get("reasoning"), dict):
+                eff = req["reasoning"].get("effort")
+            if not eff and isinstance(req.get("output_config"), dict):
+                eff = req["output_config"].get("effort")
+            if not eff and isinstance(req.get("chat_template_kwargs"), dict):
+                eff = req["chat_template_kwargs"].get("reasoning_effort")
+            effort = str(eff or self.effort_default() or "high").strip().lower()
+        return {"model": model, "thinking_effort": effort, "thinking_budget": int(budget) if budget else None}
 
     def _release_orphan_encoder(self) -> bool:
         """The engine is not running but its picture encoder still is (the engine died under a request; the encoder is a process of its own): stop it,
@@ -6160,8 +6178,11 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
+                            req_meta = self._request_thinking_meta(sampling, thinking, budget)  # [local_ext]
                             self.history.append({
                                 "id": request_id,
+                                **req_meta,
+                                "reasoning_tokens": int(thinking_n),
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
@@ -7768,15 +7789,25 @@ def make_handler(svc: Service):
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be written: {e}"}})
                 return
             if changed:
-                # [local_ext] hot-apply aliases & model_profiles without restarting the engine
+                # [local_ext] hot-apply aliases, model_profiles, reasoning_effort & reasoning_budget_tokens without restart
                 if "aliases" in changed:
                     svc.set_aliases(new.get("aliases"))
                 if "model_profiles" in changed:
                     svc.set_model_profiles(new.get("model_profiles"))
+                if "reasoning_effort" in changed:
+                    raw_eff = new.get("reasoning_effort")
+                    svc.config_effort = (clean_shared_defaults({"reasoning_effort": raw_eff}, hy4=svc.hy4).get("reasoning_effort")
+                                         if raw_eff is not None else None)
+                if "reasoning_budget_tokens" in changed:
+                    raw_bud = new.get("reasoning_budget_tokens")
+                    svc.reasoning_budget_configured = raw_bud is not None
+                    svc.reasoning_budget_tokens = int(raw_bud) if raw_bud is not None else 0
+                hot_keys = [k for k in changed if k in ("aliases", "model_profiles", "reasoning_effort", "reasoning_budget_tokens")]
                 print(f"[strata] the Settings view changed {', '.join(changed)} in {Path(svc.config_path).name} "
-                      f"(the earlier file: {bak.name}); model_profiles hot-applied", flush=True)
-            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed,
-                             "hot": [k for k in changed if k in ("aliases", "model_profiles")]})
+                      f"(the earlier file: {bak.name})" + (f"; hot-applied: {', '.join(hot_keys)}" if hot_keys else ""), flush=True)
+            else:
+                hot_keys = []
+            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed, "hot": hot_keys})
         def _foreign_origin(self) -> bool:
             """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
             or an origin the config trusts (trusted_origins: the web app behind a reverse proxy or tunnel); no Origin

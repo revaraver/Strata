@@ -189,25 +189,42 @@
     card.innerHTML = `
       <div class="vf-head">
         <span class="card-title">显存模式</span>
-        <span class="muted small" id="vf-mode">默认</span>
+        <span class="vf-head-right">
+          <span class="muted small" id="vf-mode">默认</span>
+          <button class="st-btn st-btn--secondary vf-collapse" id="vf-collapse" type="button" title="收起/展开显存面板">−</button>
+        </span>
       </div>
-      <div class="vf-btns">
-        <button class="st-btn st-btn--secondary" id="vf-fast" type="button">高 (满速)</button>
-        <button class="st-btn st-btn--secondary" id="vf-mid" type="button">中 (均衡)</button>
-        <button class="st-btn st-btn--secondary" id="vf-zero" type="button">低 (让出Comfy)</button>
-        <button class="st-btn st-btn--secondary" id="vf-unload" type="button">卸载 (全释放)</button>
+      <div class="vf-body">
+        <div class="vf-btns">
+          <button class="st-btn st-btn--secondary" id="vf-fast" type="button">高 (满速)</button>
+          <button class="st-btn st-btn--secondary" id="vf-mid" type="button">中 (均衡)</button>
+          <button class="st-btn st-btn--secondary" id="vf-zero" type="button">低 (让出Comfy)</button>
+          <button class="st-btn st-btn--secondary" id="vf-unload" type="button">卸载 (全释放)</button>
+        </div>
+        <div class="vf-set">
+          <label for="vf-fast-mib">高占用 MiB</label><input class="st-input" id="vf-fast-mib" type="number" min="0" step="256">
+          <label for="vf-mid-mib">中占用 MiB</label><input class="st-input" id="vf-mid-mib" type="number" min="0" step="256">
+          <label for="vf-zero-mib">低占用 MiB</label><input class="st-input" id="vf-zero-mib" type="number" min="0" step="256">
+        </div>
+        <div class="vf-facts" id="vf-facts"></div>
+        <div class="vf-note" id="vf-note"></div>
+        <a class="vf-link" id="vf-rt-link" href="http://127.0.0.1:8097/" target="_blank" rel="noopener noreferrer" hidden>打开推理翻译监视面板 ↗</a>
       </div>
-      <div class="vf-set">
-        <label for="vf-fast-mib">高占用 MiB</label><input class="st-input" id="vf-fast-mib" type="number" min="0" step="256">
-        <label for="vf-mid-mib">中占用 MiB</label><input class="st-input" id="vf-mid-mib" type="number" min="0" step="256">
-        <label for="vf-zero-mib">低占用 MiB</label><input class="st-input" id="vf-zero-mib" type="number" min="0" step="256">
-      </div>
-      <div class="vf-facts" id="vf-facts"></div>
-      <div class="vf-note" id="vf-note"></div>
-      <a class="vf-link" id="vf-rt-link" href="http://127.0.0.1:8097/" target="_blank" rel="noopener noreferrer" hidden>打开推理翻译监视面板 ↗</a>
     `;
     document.body.appendChild(card);
     VF.el = card;
+    const applyCollapsed = (c) => {
+      card.classList.toggle("is-collapsed", !!c);
+      document.body.classList.toggle("vf-open", !c && !card.hidden);
+      const b = card.querySelector("#vf-collapse");
+      if (b) b.textContent = c ? "+" : "−";
+    };
+    applyCollapsed(LS.get("vram_collapsed", false));
+    card.querySelector("#vf-collapse").onclick = () => {
+      const next = !card.classList.contains("is-collapsed");
+      LS.set("vram_collapsed", next);
+      applyCollapsed(next);
+    };
     refreshPresetInputs();
 
     const bindInput = (sel, key) => {
@@ -235,6 +252,7 @@
     const card = ensureVramCard();
     const show = tab === "monitor" || tab === "about";
     card.hidden = !show;
+    document.body.classList.toggle("vf-open", show && !card.classList.contains("is-collapsed"));
     if (!show || !m) return;
     const live = m.live || {};
     const eng = m.engine || {};

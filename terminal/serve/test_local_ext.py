@@ -325,5 +325,53 @@ class TestElasticVisionUnload(unittest.TestCase):
         self.assertEqual(vram_calls, [0])
 
 
+class TestThinkingHotApplyAndHistoryMeta(unittest.TestCase):
+    def test_config_hot_applies_thinking_and_records_history_meta(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "strata-mock.json"
+            cfg_path.write_text(json.dumps({"model_name": "mock-base"}), encoding="utf-8")
+            tok = server.ByteTokenizer()
+            tpl = server.ChatTemplate(server.ROOT / "serve" / "chat_template.jinja")
+            svc = server.Service(server.MockEngine(tok, ["ok"]), tok, tpl, model_name="mock-base")
+            svc.config_path = str(cfg_path)
+            svc.set_model_profiles([{"name": "p_off", "thinking": "off"}])
+
+            httpd = server.serve(svc, host="127.0.0.1", port=0)
+            port = httpd.server_address[1]
+            try:
+                base = f"http://127.0.0.1:{port}"
+                req = urllib.request.Request(
+                    f"{base}/config",
+                    data=json.dumps({"set": {"reasoning_effort": "low", "reasoning_budget_tokens": 512}}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    res = json.loads(r.read())
+                self.assertIn("reasoning_effort", res["hot"])
+                self.assertIn("reasoning_budget_tokens", res["hot"])
+                self.assertEqual(svc.config_effort, "low")
+                self.assertEqual(svc.reasoning_budget({}), 512)
+
+                svc.set_shared({"reasoning_budget_tokens": 128})
+                self.assertEqual(svc.reasoning_budget({}), 128)
+                self.assertEqual(svc.reasoning_budget({"reasoning_budget_tokens": 64}), 64)
+
+                req2 = urllib.request.Request(
+                    f"{base}/v1/chat/completions",
+                    data=json.dumps({"model": "p_off", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req2, timeout=5) as r:
+                    json.loads(r.read())
+                self.assertTrue(len(svc.history) >= 1)
+                last = svc.history[-1]
+                self.assertEqual(last["model"], "p_off")
+                self.assertEqual(last["thinking_effort"], "none")
+                self.assertEqual(last["reasoning_tokens"], 0)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
