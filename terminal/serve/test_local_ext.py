@@ -405,6 +405,7 @@ class TestElasticVisionUnload(unittest.TestCase):
             tok = server.ByteTokenizer()
             tpl = server.ChatTemplate(server.ROOT / "serve" / "chat_template.jinja")
             svc = server.Service(server.MockEngine(tok, ["ok"]), tok, tpl, model_name="mock-vis")
+            svc.api_key = "secret-key"
             svc.config_path = str(cfg_path)
 
             class FakeVision:
@@ -426,11 +427,12 @@ class TestElasticVisionUnload(unittest.TestCase):
             port = httpd.server_address[1]
             try:
                 base = f"http://127.0.0.1:{port}"
+                hdr = {"Content-Type": "application/json", "Authorization": "Bearer secret-key"}
                 # 1. Runtime hot-switch to 120s via POST /v1/vision/idle (does NOT alter config file's 0 default)
                 req = urllib.request.Request(
                     f"{base}/v1/vision/idle",
                     data=json.dumps({"idle_s": 120}).encode(),
-                    headers={"Content-Type": "application/json"},
+                    headers=hdr,
                 )
                 with urllib.request.urlopen(req, timeout=2) as r:
                     res = json.loads(r.read())
@@ -439,7 +441,8 @@ class TestElasticVisionUnload(unittest.TestCase):
                 self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["vision"]["elastic_idle_s"], 0)
 
                 # 2. Metrics reflects updated runtime idle_s
-                with urllib.request.urlopen(f"{base}/metrics", timeout=2) as r:
+                m_req = urllib.request.Request(f"{base}/metrics", headers={"Authorization": "Bearer secret-key"})
+                with urllib.request.urlopen(m_req, timeout=2) as r:
                     m = json.loads(r.read())
                 self.assertTrue(m["engine"]["vision_elastic"])
                 self.assertEqual(m["engine"]["vision_elastic_idle_s"], 120.0)
@@ -449,7 +452,7 @@ class TestElasticVisionUnload(unittest.TestCase):
                 req2 = urllib.request.Request(
                     f"{base}/v1/vision/idle",
                     data=json.dumps({"idle_s": 0}).encode(),
-                    headers={"Content-Type": "application/json"},
+                    headers=hdr,
                 )
                 with urllib.request.urlopen(req2, timeout=2) as r:
                     res2 = json.loads(r.read())
@@ -461,7 +464,7 @@ class TestElasticVisionUnload(unittest.TestCase):
                 req3 = urllib.request.Request(
                     f"{base}/config",
                     data=json.dumps({"set": {"vision.elastic_idle_s": 60}}).encode(),
-                    headers={"Content-Type": "application/json"},
+                    headers=hdr,
                 )
                 with urllib.request.urlopen(req3, timeout=2) as r:
                     res3 = json.loads(r.read())

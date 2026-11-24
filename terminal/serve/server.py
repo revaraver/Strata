@@ -7708,7 +7708,7 @@ def make_handler(svc: Service):
                     self._json(200, svc.vram_presets.write(req))
                     return
                 if path == "/v1/vision/idle":                # [local_ext] runtime hot-switch for vision.elastic_idle_s
-                    if not self._authorized():
+                    if not self._own_page("the vision idle timeout can be changed"):
                         return
                     raw_idle = req.get("idle_s") if "idle_s" in req else req.get("elastic_idle_s")
                     try:

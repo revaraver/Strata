@@ -20,7 +20,16 @@
     const h = {};
     if (json) h["Content-Type"] = "application/json";
     try {
-      const k = sessionStorage.getItem("strata.key") || localStorage.getItem("strata.key") || "";
+      let k = "";
+      const inp = document.getElementById("api-key");
+      if (inp && typeof inp.value === "string") k = inp.value.trim();
+      if (!k) {
+        const raw = localStorage.getItem("strata.apikey");
+        if (raw) {
+          try { k = String(JSON.parse(raw) || "").trim(); } catch { k = raw.trim(); }
+        }
+      }
+      if (!k) k = sessionStorage.getItem("strata.key") || localStorage.getItem("strata.key") || "";
       if (k) h["Authorization"] = "Bearer " + k;
     } catch {}
     return h;
