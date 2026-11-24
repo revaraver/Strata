@@ -58,7 +58,15 @@
     "mmproj": "R:\\data\\llm\\SC117\\Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF\\mmproj-Qwen3.8-Flash-Next-BF16.gguf",
     "model": "R:\\data\\llm\\SC117\\Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF\\Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf",
     "gpu": true,
-    "max_tokens": 1024
+    "max_tokens": 1024,
+    "elastic": true,
+    "elastic_mib": 2048,
+    "elastic_idle_s": 120
+  },
+  "env": {
+    "STRATA_PLE_AUTO_RAM": "0",
+    "STRATA_UNBUFFERED_LOAD": "0",
+    "STRATA_PREFILL_WARM": "0"
   },
   "video": {
     "fps": 2.0,

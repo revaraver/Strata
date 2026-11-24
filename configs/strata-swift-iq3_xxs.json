@@ -91,6 +91,11 @@
   "reasoning_budget_tokens": 8192,
   "reasoning_loop_recovery": "recover",
   "api_monitor": true,
+  "env": {
+    "STRATA_PLE_AUTO_RAM": "0",
+    "STRATA_UNBUFFERED_LOAD": "0",
+    "STRATA_PREFILL_WARM": "0"
+  },
   "parallel": 2,
   "effort_position": "start",
   "fit_max_tokens": true,
