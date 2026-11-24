@@ -2,6 +2,7 @@
 
 #include "strata/core/conversation_segment_pool.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/resident_allocator.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -17,16 +18,25 @@ namespace strata::core {
 
 namespace conversation_buffer_detail {
 // Where a segment's bytes come from: the process-wide segment pool (STRATA_PARK_SEGPOOL_MIB, conversation_segment_pool.hpp)
-// when one is installed and has a free run for it, else ::operator new as always.  The pool decides by pointer on the way
-// back, so allocate and deallocate always agree.
+// when one is installed and has a free run for it, else resident_detail when STRATA_DEVICE_PARK=1, else ::operator new.
 inline void* segment_alloc(size_t bytes) {
     if (SegmentPool* pool = segment_pool())
         if (void* p = pool->allocate(bytes)) return p;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    if (bytes && strata::core::resident_detail::enabled())
+        return strata::core::resident_detail::allocate(bytes);
+#endif
     return ::operator new(bytes);
 }
 inline void segment_free(void* p, size_t bytes) noexcept {
     if (SegmentPool* pool = segment_pool())
         if (pool->deallocate(p, bytes)) return;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+    if (bytes && strata::core::resident_detail::enabled()) {
+        strata::core::resident_detail::deallocate(p, bytes);
+        return;
+    }
+#endif
     ::operator delete(p);
 }
 }   // namespace conversation_buffer_detail

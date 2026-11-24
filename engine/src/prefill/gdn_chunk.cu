@@ -9,6 +9,7 @@
 // Per CTA: one (v head, 32-column slice) of the state, all chunks in order (the state slice lives in
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
+#include "strata/core/device_park.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 
 #include <cuda_runtime.h>
@@ -456,15 +457,15 @@ struct Ws {
     size_t cap = 0;          // in chunks
     void ensure(size_t chunks) {
         if (chunks <= cap) return;
-        if (A) cudaFree(A);
-        if (P) cudaFree(P);
-        if (gcum) cudaFree(gcum);
+        if (A) strata::core::park::deallocate(A);
+        if (P) strata::core::park::deallocate(P);
+        if (gcum) strata::core::park::deallocate(gcum);
         cudaGetLastError();   // a free of another device's pointer must not surface in the mallocs below
         cap = chunks;
         const size_t mat = chunks * HV * CH * CH;
-        if (cudaMalloc((void**) &A, mat * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &P, mat * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &gcum, (size_t) chunks * CH * HV * sizeof(float)) != cudaSuccess) {
+        if (strata::core::park::allocate((void**) &A, mat * sizeof(float)) != cudaSuccess ||
+            strata::core::park::allocate((void**) &P, mat * sizeof(float)) != cudaSuccess ||
+            strata::core::park::allocate((void**) &gcum, (size_t) chunks * CH * HV * sizeof(float)) != cudaSuccess) {
             int dev = 0;
             cudaGetDevice(&dev);
             size_t fb = 0, tb = 0;
@@ -478,9 +479,9 @@ struct Ws {
     ~Ws() {
         // A prompt's stage threads are created per request (std::async in the layer split): without this, each
         // request would leak its device's ~50 MB workspace until the card runs out.
-        if (A) cudaFree(A);
-        if (P) cudaFree(P);
-        if (gcum) cudaFree(gcum);
+        if (A) strata::core::park::deallocate(A);
+        if (P) strata::core::park::deallocate(P);
+        if (gcum) strata::core::park::deallocate(gcum);
     }
 };
 

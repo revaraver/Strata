@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/device_park.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -2173,14 +2174,14 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
 static bool uma_launch_probe(std::string& why) {
     (void) cudaGetLastError();
     void* p = nullptr;
-    if (cudaMalloc(&p, 64ull << 20) != cudaSuccess) { why = "a 64 MiB allocation failed"; (void) cudaGetLastError(); return false; }
+    if (strata::core::park::allocate(&p, 64ull << 20) != cudaSuccess) { why = "a 64 MiB allocation failed"; (void) cudaGetLastError(); return false; }
     cudaStream_t st = nullptr;
     bool ok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess;
     if (!ok) why = "a stream could not be created";
     if (ok) ok = cudaMemsetAsync(p, 0, 64ull << 20, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess && cudaGetLastError() == cudaSuccess;
     if (!ok && why.empty()) why = "a launch failed";
     if (st != nullptr) cudaStreamDestroy(st);
-    cudaFree(p);
+    strata::core::park::deallocate(p);
     if (!ok) (void) cudaGetLastError();
     return ok;
 }
@@ -2925,7 +2926,7 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     void* h = nullptr;
     void* d = nullptr;
     if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
-    if (cudaMalloc(&d, kBytes) != cudaSuccess) {
+    if (strata::core::park::allocate(&d, kBytes) != cudaSuccess) {
         cudaFreeHost(h);
         return -1.0;
     }
@@ -2972,7 +2973,7 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         }
     }
     if (!ok) (void) cudaGetLastError();
-    cudaFree(d);
+    strata::core::park::deallocate(d);
     cudaFreeHost(h);
     if (bw > 0.0) g_last_h2d_gbps = bw;
     return bw;
@@ -3204,12 +3205,12 @@ struct NibbleCache {
             if (nib::layer(l).on) raw_max = std::max<uint64_t>(raw_max, nib::layer(l).raw_bytes);
         cudaError_t e = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         if (e == cudaSuccess) e = cudaMallocHost((void**) &h_ptrs, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_ptrs, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_ref, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_now, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_bad, (size_t) lay.n_layers * 8);
+        if (e == cudaSuccess) e = strata::core::park::allocate((void**) &d_ptrs, (size_t) cap * 8);
+        if (e == cudaSuccess) e = strata::core::park::allocate((void**) &d_ref, (size_t) cap * 8);
+        if (e == cudaSuccess) e = strata::core::park::allocate((void**) &d_now, (size_t) cap * 8);
+        if (e == cudaSuccess) e = strata::core::park::allocate((void**) &d_bad, (size_t) lay.n_layers * 8);
         if (e == cudaSuccess) e = cudaMemsetAsync(d_bad, 0, (size_t) lay.n_layers * 8, stream);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &staging, (size_t) ((uint64_t) kBatch * raw_max));
+        if (e == cudaSuccess) e = strata::core::park::allocate((void**) &staging, (size_t) ((uint64_t) kBatch * raw_max));
         if (e != cudaSuccess) {
             err = cuda_fail("the 4-bit fill's buffers", e);
             return false;
@@ -3292,7 +3293,7 @@ struct NibbleCache {
         cudaError_t e = cudaStreamSynchronize(stream);
         std::vector<unsigned long long> bad(pending.size(), 0);
         if (e == cudaSuccess) e = cudaMemcpy(bad.data(), d_bad, bad.size() * 8, cudaMemcpyDeviceToHost);
-        if (staging != nullptr) (void) cudaFree(staging);
+        if (staging != nullptr) (void) strata::core::park::deallocate(staging);
         staging = nullptr;
         seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (e != cudaSuccess) {
@@ -3511,7 +3512,7 @@ static void prime_hw_queues() {
     }
     if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     void* buf = nullptr;
-    if (cudaMalloc(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    if (strata::core::park::allocate(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
     int lo = 0, hi = 0;
     const bool have_prio = hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess;
     std::vector<cudaStream_t> ss;
@@ -3525,7 +3526,7 @@ static void prime_hw_queues() {
         ss.push_back(s);
     }
     for (cudaStream_t s : ss) cudaStreamDestroy(s);
-    cudaFree(buf);
+    strata::core::park::deallocate(buf);
     (void) cudaGetLastError();
     std::fprintf(stderr, "strata generate: opened %zu GPU queues in a fixed order (STRATA_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
 }
@@ -5968,7 +5969,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     void* arena = nullptr;
-    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+    if (const cudaError_t ce = strata::core::park::allocate(&arena, pool_bytes); ce != cudaSuccess) {
         // #486: the arena is the first large allocation and its size does not depend on the context, so what is
         // missing is held by something else: say how much was free
         cudaGetLastError();
@@ -6102,7 +6103,7 @@ int main(int argc, char** argv) {
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
+        if (strata::core::park::allocate(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
             std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");
@@ -6395,8 +6396,8 @@ int main(int argc, char** argv) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // now allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+        if (strata::core::park::allocate((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+            strata::core::park::allocate((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
             return 1;
         }
@@ -6409,7 +6410,7 @@ int main(int argc, char** argv) {
     }
 
     float* d_parts = nullptr;
-    if (cudaMalloc(&d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
+    if (strata::core::park::allocate(&d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
         cudaMemset(d_parts, 0, (size_t) K * g.n_embd * 4) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: the parts buffer failed\n");
         return 1;
@@ -6608,7 +6609,7 @@ int main(int argc, char** argv) {
             skip_s = skip;
         }
         void* arena_s = nullptr;
-        if (cudaMalloc(&arena_s, pool_s) != cudaSuccess ||
+        if (strata::core::park::allocate(&arena_s, pool_s) != cudaSuccess ||
             !st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // #486: what that card had free
@@ -6670,7 +6671,7 @@ int main(int argc, char** argv) {
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
         if (o.vision) {
-            if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
+            if (strata::core::park::allocate(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
                 cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
                 std::fprintf(stderr, "strata generate: layer split, CUDA%d: the image position table failed\n", st.dev);
@@ -7541,9 +7542,9 @@ int main(int argc, char** argv) {
             // set_layer_range (an explicit split loads its later stages eagerly): reset it to ours
             strata::core::NativeDense::set_layer_range((int) lo, (int) hi);
             table = strata::core::WeightTable{};
-            cudaFree(base);
+            strata::core::park::deallocate(base);
             base = nullptr;
-            if (cudaMalloc(&base, bytes) != cudaSuccess) {
+            if (strata::core::park::allocate(&base, bytes) != cudaSuccess) {
                 cudaGetLastError();
                 err = "the trimmed weight arena could not be allocated";
                 return false;
@@ -7660,7 +7661,7 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        if (strata::core::park::allocate(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
@@ -7696,7 +7697,7 @@ int main(int argc, char** argv) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
         void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
+        if (strata::core::park::allocate(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
             strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
@@ -8002,9 +8003,9 @@ int main(int argc, char** argv) {
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (strata::core::park::allocate(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
                     cudaGetLastError();
-                    if (buf != nullptr) cudaFree(buf);
+                    if (buf != nullptr) strata::core::park::deallocate(buf);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
@@ -8361,7 +8362,7 @@ int main(int argc, char** argv) {
         return bytes;
     };
     float* d_logits = nullptr;
-    if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
+    if (strata::core::park::allocate(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
         std::fprintf(stderr, "strata generate: the logits buffer failed%s\n", vram_free_note().c_str());
         return 1;
@@ -10310,15 +10311,15 @@ int main(int argc, char** argv) {
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
         const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
-        if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_q8, (size_t) (g.n_embd / 32) * 34) != cudaSuccess ||
+        if (strata::core::park::allocate(&hit_scratch, (size_t) sb) != cudaSuccess ||
+            strata::core::park::allocate((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
+            strata::core::park::allocate((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
+            strata::core::park::allocate((void**) &d_hit_q8, (size_t) (g.n_embd / 32) * 34) != cudaSuccess ||
             // R4.2h: the fp32 activation scales.  Without this the GPU's hits use the block's fp16 `d`
             // while the CPU's misses use `ActQ::scale`, which is fp32 - a 4.761e-04 relative disagreement on
             // every chunk, and the reason enabling the cache changed the tokens.
-            cudaMalloc((void**) &d_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess) {
+            strata::core::park::allocate((void**) &d_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) != cudaSuccess ||
+            strata::core::park::allocate((void**) &d_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: the R4 hit path could not allocate its device buffers\n");
             return 1;
         }
@@ -10517,7 +10518,7 @@ int main(int argc, char** argv) {
                native_head.run(ss.block.mixed, d_logits, stream, err);
     };
     float* d_emb = nullptr;
-    if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
+    if (strata::core::park::allocate(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: the embedding buffer failed\n");
         return 1;
     }
@@ -10526,7 +10527,7 @@ int main(int argc, char** argv) {
     // error surfaces at the NEXT synchronising call, which here was the next token's `embed_row`, reporting an
     // illegal access on a weight plane.  Nothing in the parameter names said device.
     int* d_next = nullptr;
-    if (cudaMalloc(&d_next, sizeof(int)) != cudaSuccess) {
+    if (strata::core::park::allocate(&d_next, sizeof(int)) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: the sampler output buffer failed\n");
         return 1;
     }
@@ -10792,7 +10793,7 @@ int main(int argc, char** argv) {
         std::printf("  three sum slightly above it because each launch carries the driver's gap.\n");
         strata::core::session_graphs_free(gr);
         strata::core::doorbell_free(db);
-        cudaFree(d_next);
+        strata::core::park::deallocate(d_next);
         return 0;
     }
 
@@ -10929,8 +10930,8 @@ int main(int argc, char** argv) {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != strata::core::kNotResident) ++resident;
             }
-        if (cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &d_hit_count, sizeof(int32_t)) != cudaSuccess ||
+        if (strata::core::park::allocate((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
+            strata::core::park::allocate((void**) &d_hit_count, sizeof(int32_t)) != cudaSuccess ||
             res_put(d_res) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: the device residency table could not be staged\n");
             return 1;
@@ -10968,7 +10969,7 @@ int main(int argc, char** argv) {
         }
         for (auto& st : stages) {   // layer split across GPUs: the same table on every device
             const strata::core::OnDevice on(st->dev);
-            if (cudaMalloc((void**) &st->d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
+            if (strata::core::park::allocate((void**) &st->d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
                 res_put(st->d_res) !=
                     cudaSuccess) {
                 std::fprintf(stderr, "strata generate: layer split: CUDA%d residency table failed\n", st->dev);
@@ -13138,7 +13139,7 @@ int main(int argc, char** argv) {
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-        if (const strata::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+        if (const strata::core::OnDevice on_h(hist_dev); strata::core::park::allocate(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
@@ -13248,11 +13249,11 @@ int main(int argc, char** argv) {
                         }
                         if (e0 == cudaSuccess && e1 == cudaSuccess) {
                             const strata::core::OnDevice on_dst(dev_to);
-                            if (cudaMalloc((void**) &h, hb) == cudaSuccess && cudaMemset(h, 0, hb) == cudaSuccess) {
+                            if (strata::core::park::allocate((void**) &h, hb) == cudaSuccess && cudaMemset(h, 0, hb) == cudaSuccess) {
                                 p2p_allocated = true;
                             } else {
                                 cudaGetLastError();
-                                if (h != nullptr) { cudaFree(h); h = nullptr; }
+                                if (h != nullptr) { strata::core::park::deallocate(h); h = nullptr; }
                             }
                         }
                     }
@@ -13383,7 +13384,7 @@ int main(int argc, char** argv) {
                                  gs.dev, st + 1, err.c_str());
                     return 1;
                 }
-                if (last && !mtp_first && cudaMalloc((void**) &pl_mtp_R, (size_t) strata::kernels::kVerifyNarrowT * (size_t) (g.hc * g.n_embd) *
+                if (last && !mtp_first && strata::core::park::allocate((void**) &pl_mtp_R, (size_t) strata::kernels::kVerifyNarrowT * (size_t) (g.hc * g.n_embd) *
                                                                sizeof(float)) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the drafter's row buffer does not fit\n");
                     return 1;
@@ -13391,7 +13392,7 @@ int main(int argc, char** argv) {
             }
             if (mtp_first) {   // the drafter's row buffer on its own card (the first)
                 const strata::core::OnDevice on_m(mtp.device());
-                if (cudaMalloc((void**) &pl_mtp_R, (size_t) strata::kernels::kVerifyNarrowT * (size_t) (g.hc * g.n_embd) *
+                if (strata::core::park::allocate((void**) &pl_mtp_R, (size_t) strata::kernels::kVerifyNarrowT * (size_t) (g.hc * g.n_embd) *
                                                        sizeof(float)) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the drafter's row buffer does not fit\n");
                     return 1;
@@ -13433,7 +13434,7 @@ int main(int argc, char** argv) {
             std::vector<int64_t> reached;
             std::vector<int> slot0, nt;
             std::vector<cudaStream_t> cs;   // per stage: its copies into the landing (on the stage's own card)
-            ~Df2PromptLand() { if (dev != nullptr) { cudaSetDevice(dev_id); cudaFree(dev); } }
+            ~Df2PromptLand() { if (dev != nullptr) { cudaSetDevice(dev_id); strata::core::park::deallocate(dev); } }
         } dland;
         auto df2_stage_prefill = [&](int k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[(size_t) k - 1]->sp; };
         auto df2_stage_prompt_taps_reserve = [&](std::string& why) -> bool {
@@ -13451,7 +13452,7 @@ int main(int argc, char** argv) {
             }
             const strata::core::OnDevice on_d(df2.device());
             dland.dev_id = df2.device();
-            if (cudaMalloc((void**) &dland.dev, (size_t) 2048 * (size_t) df2.n_taps() * (size_t) g.n_embd * 4) != cudaSuccess) {
+            if (strata::core::park::allocate((void**) &dland.dev, (size_t) 2048 * (size_t) df2.n_taps() * (size_t) g.n_embd * 4) != cudaSuccess) {
                 (void) cudaGetLastError();
                 dland.dev = nullptr;
                 why = "the prompt landing of the DFlash2 taps does not fit in VRAM";
@@ -13555,7 +13556,7 @@ int main(int argc, char** argv) {
 #endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
-        auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
+        auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) strata::core::park::deallocate(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp && !batch_df2) {
             // like the solo drafter's `bind` above: the last stage's weights (embedding) and head, and the residual
@@ -13564,7 +13565,7 @@ int main(int argc, char** argv) {
             for (int b = 0; b < o.batch; ++b) {
                 float* r = nullptr;
                 const size_t bytes = (size_t) pm_drafter_rows() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
-                if (cudaMalloc((void**) &r, bytes) != cudaSuccess) {
+                if (strata::core::park::allocate((void**) &r, bytes) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: batch MTP slot %d residual buffer does not fit%s\n",
                                  b, vram_free_note().c_str());
                     return 1;
@@ -13651,7 +13652,7 @@ int main(int argc, char** argv) {
                 sn.bytes = gdn_snapshot_bytes(sst);
                 sn.state = (void*) sst.gdn_state;
                 const strata::core::OnDevice on(sn.dev);
-                if (cudaMalloc((void**) &sn.buf[0], sn.bytes) != cudaSuccess) {
+                if (strata::core::park::allocate((void**) &sn.buf[0], sn.bytes) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows 2: the GDN snapshot of stage %d (%.1f MiB) does "
                                          "not fit; the decode stays serial\n", st + 1, (double) sn.bytes / 1048576.0);
                     cudaGetLastError();
@@ -13660,7 +13661,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (pl_snap_overlap) {
-                    bool ok_s = cudaMalloc((void**) &sn.buf[1], sn.bytes) == cudaSuccess &&
+                    bool ok_s = strata::core::park::allocate((void**) &sn.buf[1], sn.bytes) == cudaSuccess &&
                                 cudaStreamCreateWithFlags(&sn.side, cudaStreamNonBlocking) == cudaSuccess;
                     for (int i = 0; i < 2 && ok_s; ++i)
                         ok_s = cudaEventCreateWithFlags(&sn.pre[i], cudaEventDisableTiming) == cudaSuccess &&
@@ -15063,7 +15064,7 @@ int main(int argc, char** argv) {
                     int32_t* vals = nullptr; void* hp = nullptr;
                     std::vector<int32_t> iota((size_t) g.n_layers + 1);
                     for (size_t i = 0; i < iota.size(); ++i) iota[i] = (int32_t) i;
-                    if (cudaMalloc((void**) &vals, iota.size() * 4) == cudaSuccess &&
+                    if (strata::core::park::allocate((void**) &vals, iota.size() * 4) == cudaSuccess &&
                         cudaMemcpy(vals, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
                         cudaHostAlloc(&hp, 64, cudaHostAllocPortable) == cudaSuccess) {
                         *(volatile int32_t*) hp = -1;
@@ -16224,7 +16225,7 @@ int main(int argc, char** argv) {
         if (strata::core::kfd_quiet::load_moves().staged_copy_warm) {
             static void* warm_dev = nullptr;
             const size_t wn = strata::core::kfd_quiet::kStagedWarmBytes;
-            if (warm_dev == nullptr && cudaMalloc(&warm_dev, wn) != cudaSuccess) warm_dev = nullptr;
+            if (warm_dev == nullptr && strata::core::park::allocate(&warm_dev, wn) != cudaSuccess) warm_dev = nullptr;
             if (warm_dev != nullptr) {
                 std::vector<unsigned char> wh(wn, 0);
                 if (cudaMemcpy(warm_dev, wh.data(), wn, cudaMemcpyHostToDevice) == cudaSuccess)
@@ -16481,7 +16482,7 @@ int main(int argc, char** argv) {
                 p.first_now = -1;   // laid out again at the next loan
             }
         };
-        auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
+        auto vram_command = [&](const std::string& cmd, std::string& e, bool parking = false) -> bool {
             // Grammar (back-compat kept): `VRAM` = every card to start reserve; `VRAM <reserve_mib>` = every card;
             // `VRAM <reserve_mib> <dev>` = ONE card only (CUDA device id).
             std::vector<std::string> tk;
@@ -16545,7 +16546,7 @@ int main(int argc, char** argv) {
                 cudaMemGetInfo(&fb, &tb);
                 const int64_t mapped = cd.c->mapped_bytes();
                 if ((int64_t) fb < want_free) {
-                    const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(),
+                    const int64_t floor_slots = parking ? 0 : std::min<int64_t>(cd.c->full_slots(),
                         g_lend_keep + (cd.part != nullptr && cd.part->first >= 0 ? part_slots(*cd.part, 256) : 0));
                     const int64_t floor_b = cd.c->bytes_of(floor_slots);
                     int64_t keep = mapped - (want_free - (int64_t) fb);
@@ -18354,6 +18355,37 @@ int main(int argc, char** argv) {
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
+            if (line == "PARK" || line.rfind("WAKE", 0) == 0) {
+                std::string e;
+                const auto started = Clock::now();
+                const bool parking = line == "PARK";
+                if (batch_on()) e = "device park: batch slots are decoding";
+                else if (!strata::core::park::enabled()) e = "start with STRATA_DEVICE_PARK=1";
+                else if (!stages.empty() || peer.valid() || piped) e = "device park supports a single CUDA GPU";
+                else if (parking) {
+                    if (!strata::core::park::asleep()) {
+                        park_current(0);
+                        if (vram_command("VRAM 2147483647", e, true)) strata::core::park::release(e);
+                    }
+                } else if (strata::core::park::resume(e)) {
+                    vram_command("VRAM" + line.substr(4), e);
+                }
+                if (!e.empty()) std::printf("ERR %s\n", e.c_str());
+                else {
+                    size_t free_b = 0, total_b = 0; cudaMemGetInfo(&free_b, &total_b);
+                    std::printf("%s parked=%d host_bytes=%llu vram_free_mib=%llu ms=%.1f\n",
+                        parking ? "PARK" : "WAKE", (int) strata::core::park::asleep(),
+                        (unsigned long long) strata::core::park::saved_bytes(), (unsigned long long) (free_b >> 20),
+                        std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+                }
+                std::fflush(stdout);
+                continue;
+            }
+            if (strata::core::park::asleep() && line != "QUIT") {
+                std::printf("ERR device is parked; send WAKE before a device command\n");
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
@@ -18925,8 +18957,9 @@ int main(int argc, char** argv) {
                 if (!geni) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 } else {
-                    struct Img { int64_t n, nx, ny; size_t off; };
+                    struct Img { int64_t n, nx, ny; size_t off; size_t pos_off; };   // [local_ext] pos_off into img_pos, (size_t)-1 for SVE1
                     std::vector<Img> imgs;
+                    std::vector<int32_t> img_pos;   // (t,h,w) per token, SVE2 (video) records only
                     img_rows.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
@@ -18934,8 +18967,10 @@ int main(int argc, char** argv) {
                         int32_t hdr[5];
                         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
                         if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                        const bool sve2 = got == 5 && hdr[0] == 0x32455653;   // 'SVE2': 3D video, positions follow the floats
+                        if (sve2) { int32_t nframes; if (std::fread(&nframes, sizeof(int32_t), 1, f) != 1) { ve = "short SVE2 header"; break; } }
+                        if (got != 5 || (hdr[0] != 0x31455653 && !sve2) || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                            (!sve2 && (int64_t) hdr[2] * hdr[3] != hdr[1]) || hdr[4] != (int32_t) g.n_embd) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
@@ -18943,7 +18978,15 @@ int main(int argc, char** argv) {
                         const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
                         img_rows.resize(off + cnt);
                         if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                        size_t pos_off = (size_t) -1;
+                        if (sve2) {
+                            pos_off = img_pos.size();
+                            img_pos.resize(pos_off + (size_t) hdr[1] * 3);
+                            if (std::fread(img_pos.data() + pos_off, sizeof(int32_t), (size_t) hdr[1] * 3, f) != (size_t) hdr[1] * 3) {
+                                ve = "short SVE2 positions"; break;
+                            }
+                        }
+                        imgs.push_back({hdr[1], hdr[2], hdr[3], off, pos_off});
                     }
                     if (f) std::fclose(f);
                     int64_t p = 0, i = 0;
@@ -18965,13 +19008,21 @@ int main(int argc, char** argv) {
                             if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
                                 ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                                      " rows but fewer <|image_pad|> tokens";
+                        int64_t span = 0;
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
-                            const int64_t y = j / im.nx, x = j % im.nx;
-                            put(i + j, p, p + y, p + x);
+                            if (im.pos_off == (size_t) -1) {
+                                const int64_t y = j / im.nx, x = j % im.nx;
+                                put(i + j, p, p + y, p + x);
+                                span = std::max(span, std::max(im.nx, im.ny));
+                            } else {
+                                const int32_t* q = img_pos.data() + im.pos_off + (size_t) j * 3;
+                                put(i + j, p + q[0], p + q[1], p + q[2]);
+                                span = std::max(span, std::max((int64_t) q[0], std::max((int64_t) q[1], (int64_t) q[2])) + 1);
+                            }
                             row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
                         }
                         i += im.n;
-                        p += std::max(im.nx, im.ny);
+                        p += span;
                     }
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
@@ -19061,12 +19112,12 @@ int main(int argc, char** argv) {
                 // another address than last time (#5188's case on a large card)
                 void* move_spacer = nullptr;
                 static const bool test_move = std::getenv("STRATA_HEAD_ALIAS_TEST_MOVE") != nullptr;
-                if (test_move && cudaMalloc(&move_spacer, (size_t) native_head.weight_bytes()) != cudaSuccess) {
+                if (test_move && strata::core::park::allocate(&move_spacer, (size_t) native_head.weight_bytes()) != cudaSuccess) {
                     (void) cudaGetLastError();
                     move_spacer = nullptr;
                 }
                 const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device);
-                if (move_spacer != nullptr) (void) cudaFree(move_spacer);
+                if (move_spacer != nullptr) (void) strata::core::park::deallocate(move_spacer);
                 if (!head_ok) {
                     std::printf("ERR restoring the native output head failed: %s\n", err.c_str());
                     return 1;
@@ -25446,12 +25497,12 @@ int main(int argc, char** argv) {
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);
-    cudaFree(d_next);
-    cudaFree(d_logits);
-    cudaFree(d_emb);
-    cudaFree(d_parts);
-    cudaFree(sbuf);
-    cudaFree(arena);
+    strata::core::park::deallocate(d_next);
+    strata::core::park::deallocate(d_logits);
+    strata::core::park::deallocate(d_emb);
+    strata::core::park::deallocate(d_parts);
+    strata::core::park::deallocate(sbuf);
+    strata::core::park::deallocate(arena);
     return 0;
 }
 

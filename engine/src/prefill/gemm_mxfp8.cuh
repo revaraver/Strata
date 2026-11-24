@@ -8,6 +8,7 @@
 //   - Direct GGUF -> MXFP8 fused dequant kernels for Q8_0 and Q6_K (eliminates dequant_f16 intermediate write!);
 //   - Shape gate (N >= 1024) skips small-N HC-down projections where X quantization exceeds GEMM savings.
 #pragma once
+#include "strata/core/device_park.hpp"
 
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
 
@@ -243,20 +244,20 @@ struct State {
     bool logged = false;
 
     ~State() {
-        if (slab) cudaFree(slab);
-        if (x_fp8) cudaFree(x_fp8);
-        if (x_sf) cudaFree(x_sf);
-        if (w_fp8) cudaFree(w_fp8);
-        if (w_sf) cudaFree(w_sf);
-        if (own_ws && ws) cudaFree(ws);
+        if (slab) strata::core::park::deallocate(slab);
+        if (x_fp8) strata::core::park::deallocate(x_fp8);
+        if (x_sf) strata::core::park::deallocate(x_sf);
+        if (w_fp8) strata::core::park::deallocate(w_fp8);
+        if (w_sf) strata::core::park::deallocate(w_sf);
+        if (own_ws && ws) strata::core::park::deallocate(ws);
         if (lt) cublasLtDestroy(lt);
     }
 
     static bool grow_buf(uint8_t*& p, size_t& cap, size_t need) {
         if (need <= cap && p != nullptr) return true;
-        if (p != nullptr) { cudaFree(p); p = nullptr; cap = 0; }
+        if (p != nullptr) { strata::core::park::deallocate(p); p = nullptr; cap = 0; }
         const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
-        if (cudaMalloc((void**) &p, alloc) != cudaSuccess) {
+        if (strata::core::park::allocate((void**) &p, alloc) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
@@ -274,7 +275,7 @@ struct State {
         ws_bytes = workspace_bytes;
         if (ws == nullptr || ws_bytes < (4u << 20)) {
             const size_t want = 32u << 20;
-            if (cudaMalloc(&ws, want) == cudaSuccess) {
+            if (strata::core::park::allocate(&ws, want) == cudaSuccess) {
                 ws_bytes = want;
                 own_ws = true;
             } else {
@@ -294,7 +295,7 @@ struct State {
                 const size_t reserve = 4ull << 30;
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > reserve + (256ull << 20)) {
                     const size_t want = std::min<size_t>((size_t) budget, fb - reserve);
-                    if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
+                    if (strata::core::park::allocate((void**) &slab, want) == cudaSuccess) {
                         slab_cap = want;
                         slab_used = 0;
                     } else {

@@ -10,6 +10,7 @@
 // Zero FP16 weight dequantization: reads native block_nvfp4 directly via 100% coalesced 32-byte loads,
 // quantizes FP16 activations on-the-fly to matching split-half E2M1 + UE4M3 + per-64 FP32 g_blk (40B / 64 vals),
 // and achieves 4x Blackwell FP4 Tensor Core throughput (~800+ TFLOPS) with ~20.5 KB smem and 0 register spills.
+#include "strata/core/device_park.hpp"
 #include "strata/prefill/dense_fp4_tc.hpp"
 
 #include <cuda_fp16.h>
@@ -431,12 +432,12 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
         std::lock_guard<std::mutex> lk(g_mu);
         if (need > st.act_cap || st.act_buf == nullptr) {
             if (st.act_buf != nullptr) {
-                cudaFree(st.act_buf);
+                strata::core::park::deallocate(st.act_buf);
                 st.act_buf = nullptr;
                 st.act_cap = 0;
             }
             const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
-            if (cudaMalloc((void**) &st.act_buf, alloc) != cudaSuccess) {
+            if (strata::core::park::allocate((void**) &st.act_buf, alloc) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }

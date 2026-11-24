@@ -1,4 +1,5 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
+#include "strata/core/device_park.hpp"
 #include "strata/core/dflash2.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -45,7 +46,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : exec_)
         if (e) cudaGraphExecDestroy(e);
-    auto fr = [](void* p) { if (p) cudaFree(p); };
+    auto fr = [](void* p) { if (p) strata::core::park::deallocate(p); };
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
@@ -85,7 +86,7 @@ void Dflash2Drafter::free_ctx_batch() {
     if (!ctx_batch_) return;
     auto* cb = ctx_batch_;
     ctx_batch_ = nullptr;
-    auto fr = [](void* p) { if (p) cudaFree(p); };
+    auto fr = [](void* p) { if (p) strata::core::park::deallocate(p); };
     fr(cb->pos); fr(cb->rt); fr(cb->xqc); fr(cb->xdc); fr(cb->fcy); fr(cb->kc); fr(cb->vc);
     for (int i = 0; i < 2; ++i) {
         if (cb->h_logq[i]) cudaFreeHost(cb->h_logq[i]);
@@ -101,7 +102,7 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
     constexpr int B = CtxBatch::kB;
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-        return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
+        return strata::core::park::allocate((void**) p, n * sizeof(T)) == cudaSuccess;
     };
     const size_t tap_n = std::max<size_t>(taps_.size(), 1) * (size_t) N_;
     bool ok = dev(&cb->pos, B) && dev(&cb->rt, (size_t) B * 128) &&
@@ -233,14 +234,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
-    if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
+    if (strata::core::park::allocate((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
     for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
     std::vector<uint8_t> stage(max_bytes);
     uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
-    struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
+    if (strata::core::park::allocate((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
+    struct TmpFree { uint8_t* p; ~TmpFree() { strata::core::park::deallocate(p); } } tmp_free{tmp};
     for (const Tensor& t : tensors_) {
 #if defined(_WIN32)
         _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
@@ -305,7 +306,7 @@ bool Dflash2Drafter::make_streams(std::string& err) {
 bool Dflash2Drafter::alloc(std::string& err) {
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-        if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
+        if (strata::core::park::allocate((void**) p, n * sizeof(T)) != cudaSuccess) return false;
         vram_ += n * sizeof(T);
         return true;
     };
@@ -331,7 +332,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
-    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2: ring tags"; return false; }
+    if (strata::core::park::allocate((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2: ring tags"; return false; }
     vram_ += (uint64_t) kRing * 8;
     cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
     for (int64_t& t : slot_pos_) t = -1;
@@ -355,13 +356,13 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
         } else {
-            if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
+            if (strata::core::park::allocate((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
             vram_ += vocab.size() * 4;
             cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
         }
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+    if (!logits_ && strata::core::park::allocate((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
     return true;
@@ -417,35 +418,35 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         int32_t* dv = nullptr;
         {
             const OnDevice on_head(head_device);
-            if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &tmp, bytes) != cudaSuccess) {
-                if (dv) cudaFree(dv);
+            if (strata::core::park::allocate((void**) &dv, vocab.size() * 4) != cudaSuccess || strata::core::park::allocate((void**) &tmp, bytes) != cudaSuccess) {
+                if (dv) strata::core::park::deallocate(dv);
                 err = "dflash2: the draft vocabulary's head rows do not fit on the head's card";
                 return false;
             }
             cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
             kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), tmp, nullptr);
             cudaDeviceSynchronize();
-            cudaFree(dv);
+            strata::core::park::deallocate(dv);
         }
-        if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
-            { const OnDevice on_head(head_device); cudaFree(tmp); }
+        if (strata::core::park::allocate((void**) &dhead_, bytes) != cudaSuccess) {
+            { const OnDevice on_head(head_device); strata::core::park::deallocate(tmp); }
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
         const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
-        { const OnDevice on_head(head_device); cudaFree(tmp); }
+        { const OnDevice on_head(head_device); strata::core::park::deallocate(tmp); }
         if (pe != cudaSuccess) { err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
         vram_ += bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty() && head->is_split()) {
         const size_t bytes = (size_t) ((int64_t) vocab.size() * row_bytes);
-        if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
+        if (strata::core::park::allocate((void**) &dhead_, bytes) != cudaSuccess) {
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
         if (!head->gather_rows(vocab.data(), (int64_t) vocab.size(), device_, dhead_, err)) {
-            cudaFree(dhead_);
+            strata::core::park::deallocate(dhead_);
             dhead_ = nullptr;
             return false;
         }
@@ -454,15 +455,15 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty()) {
         int32_t* dv = nullptr;
-        if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
-            if (dv) cudaFree(dv);
+        if (strata::core::park::allocate((void**) &dv, vocab.size() * 4) != cudaSuccess || strata::core::park::allocate((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
+            if (dv) strata::core::park::deallocate(dv);
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
         cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
         kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), dhead_, nullptr);
         cudaDeviceSynchronize();
-        cudaFree(dv);
+        strata::core::park::deallocate(dv);
         vram_ += (uint64_t) ((int64_t) vocab.size() * row_bytes);
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
@@ -672,7 +673,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
-    if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
+    if (strata::core::park::allocate((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
     return true;
@@ -904,10 +905,10 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     const size_t rows = pos.size();
     const size_t cap = (size_t) kRing;   // a window is at most 2048 rows
     if (rb_q_ == nullptr) {
-        if (cudaMalloc((void**) &rb_q_, (cap + kRows) * 2560) != cudaSuccess || cudaMalloc((void**) &rb_d_, (cap + kRows) * 80 * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) != cudaSuccess) {
-            if (rb_q_) cudaFree(rb_q_);
-            if (rb_d_) cudaFree(rb_d_);
+        if (strata::core::park::allocate((void**) &rb_q_, (cap + kRows) * 2560) != cudaSuccess || strata::core::park::allocate((void**) &rb_d_, (cap + kRows) * 80 * sizeof(float)) != cudaSuccess ||
+            strata::core::park::allocate((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) != cudaSuccess) {
+            if (rb_q_) strata::core::park::deallocate(rb_q_);
+            if (rb_d_) strata::core::park::deallocate(rb_d_);
             rb_q_ = nullptr; rb_d_ = nullptr; rb_pos_ = nullptr;
             (void) cudaGetLastError();
             err = "dflash2: the ring rebuild's scratch does not fit";

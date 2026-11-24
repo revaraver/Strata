@@ -76,6 +76,7 @@
     "port": 8097
   },
   "env": {
+    "STRATA_DEVICE_PARK": "1",
     "STRATA_MMQ_KQ": "1",
     "STRATA_PLE_AUTO_RAM": "0",
     "STRATA_UNBUFFERED_LOAD": "0",

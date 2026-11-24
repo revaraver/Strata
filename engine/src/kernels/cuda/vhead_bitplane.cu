@@ -17,6 +17,7 @@
 //     product ONLY on the surviving 16-row tiles (typically 1..4 tiles per token), reducing the exact argmax via an
 //     order-preserving 64-bit atomicMax (lowest row index wins ties). Zero false negatives, zero overflow regardless
 //     of where the argmax row sits in the vocabulary.
+#include "strata/core/device_park.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/kernels/dp4a.hpp"
 
@@ -702,14 +703,14 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
     const size_t scratch_tilehi = (size_t) BitplaneHeadHandle::kMaxT * (size_t) h->n_tiles * sizeof(float);
     const size_t scratch_best = BitplaneHeadHandle::kMaxT * sizeof(unsigned long long);
 
-    bool ok = cudaMalloc(&h->hi_tiled, hi_bytes) == cudaSuccess &&
-              cudaMalloc(&h->d_tiled, d_bytes) == cudaSuccess &&
-              cudaMalloc(&h->rho, rho_bytes) == cudaSuccess &&
-              cudaMalloc(&h->d_x_norm, scratch_xnorm) == cudaSuccess &&
-              cudaMalloc(&h->d_x_sum, scratch_xsum) == cudaSuccess &&
-              cudaMalloc(&h->d_max_lo, scratch_maxlo) == cudaSuccess &&
-              cudaMalloc(&h->d_tile_hi, scratch_tilehi) == cudaSuccess &&
-              cudaMalloc(&h->d_best, scratch_best) == cudaSuccess;
+    bool ok = strata::core::park::allocate(&h->hi_tiled, hi_bytes) == cudaSuccess &&
+              strata::core::park::allocate(&h->d_tiled, d_bytes) == cudaSuccess &&
+              strata::core::park::allocate(&h->rho, rho_bytes) == cudaSuccess &&
+              strata::core::park::allocate(&h->d_x_norm, scratch_xnorm) == cudaSuccess &&
+              strata::core::park::allocate(&h->d_x_sum, scratch_xsum) == cudaSuccess &&
+              strata::core::park::allocate(&h->d_max_lo, scratch_maxlo) == cudaSuccess &&
+              strata::core::park::allocate(&h->d_tile_hi, scratch_tilehi) == cudaSuccess &&
+              strata::core::park::allocate(&h->d_best, scratch_best) == cudaSuccess;
     if (!ok) {
         (void) cudaGetLastError();
         vhead_bitplane_destroy(h);
@@ -739,14 +740,14 @@ BitplaneHeadHandle* vhead_bitplane_create(int ggml_type, const void* d_weights, 
 
 void vhead_bitplane_destroy(BitplaneHeadHandle* h) {
     if (h == nullptr) return;
-    if (h->hi_tiled) cudaFree(h->hi_tiled);
-    if (h->d_tiled) cudaFree(h->d_tiled);
-    if (h->rho) cudaFree(h->rho);
-    if (h->d_x_norm) cudaFree(h->d_x_norm);
-    if (h->d_x_sum) cudaFree(h->d_x_sum);
-    if (h->d_max_lo) cudaFree(h->d_max_lo);
-    if (h->d_tile_hi) cudaFree(h->d_tile_hi);
-    if (h->d_best) cudaFree(h->d_best);
+    if (h->hi_tiled) strata::core::park::deallocate(h->hi_tiled);
+    if (h->d_tiled) strata::core::park::deallocate(h->d_tiled);
+    if (h->rho) strata::core::park::deallocate(h->rho);
+    if (h->d_x_norm) strata::core::park::deallocate(h->d_x_norm);
+    if (h->d_x_sum) strata::core::park::deallocate(h->d_x_sum);
+    if (h->d_max_lo) strata::core::park::deallocate(h->d_max_lo);
+    if (h->d_tile_hi) strata::core::park::deallocate(h->d_tile_hi);
+    if (h->d_best) strata::core::park::deallocate(h->d_best);
     delete h;
 }
 

@@ -167,8 +167,12 @@
         notify("warn", "模型正忙", "请等待当前生成完成后再切换显存档位。");
       } else if (j.status === "ok") {
         notify("success", "显存已调整", j.vram_free_mib != null ? `当前空闲 ${fmtNum(j.vram_free_mib / 1024, 1)} GB` : "");
-      } else if (path === "unload") {
-        notify("success", "模型已卸载", "已释放全部显存，下次请求自动重新加载。");
+      } else if (path.startsWith("unload")) {
+        if (j.parked) {
+          notify("success", "显存已休眠 (保KV)", "进程与对话 KV 已留在锁页内存，下次请求 2–4 秒恢复。");
+        } else {
+          notify("success", "模型已完全卸载", "引擎进程已退出并释放全部显存，下次请求冷启动重载。");
+        }
       } else {
         notify("info", "显存指令已提交", j.note || j.status || "");
       }
@@ -199,7 +203,8 @@
           <button class="st-btn st-btn--secondary" id="vf-fast" type="button">高 (满速)</button>
           <button class="st-btn st-btn--secondary" id="vf-mid" type="button">中 (均衡)</button>
           <button class="st-btn st-btn--secondary" id="vf-zero" type="button">低 (让出Comfy)</button>
-          <button class="st-btn st-btn--secondary" id="vf-unload" type="button">卸载 (全释放)</button>
+          <button class="st-btn st-btn--secondary" id="vf-unload" type="button" title="显存休眠：释放显存但保留进程与 KV，2-4 秒秒醒">卸载 (休眠)</button>
+          <button class="st-btn st-btn--secondary vf-full-btn" id="vf-unload-full" type="button" title="退出引擎进程并释放全部显存与锁页内存">完全卸载 (退出进程)</button>
         </div>
         <div class="vf-set">
           <label for="vf-fast-mib">高占用 MiB</label><input class="st-input" id="vf-fast-mib" type="number" min="0" step="256">
@@ -244,6 +249,7 @@
     card.querySelector("#vf-mid").onclick = () => postVramAction("v1/vram", { reserve_mib: toReserve(VF.mid) });
     card.querySelector("#vf-zero").onclick = () => postVramAction("v1/vram", { reserve_mib: toReserve(VF.zero) });
     card.querySelector("#vf-unload").onclick = () => postVramAction("unload", {});
+    card.querySelector("#vf-unload-full").onclick = () => postVramAction("unload?full=1", {});
     loadPresetsFromServer();
     return card;
   }
@@ -261,29 +267,39 @@
     if (hw.gpu_mem_total != null) VF.total = Math.round(hw.gpu_mem_total / (1024 * 1024));
 
     const unloaded = live.state === "unloaded";
+    const parked = Boolean(eng.parked || v.parked);
+    const parkCap = Boolean(eng.device_park_enabled);
     const r = v.reserve_mib;
     let mode = "默认", on = "";
-    if (unloaded) { mode = "已卸载"; on = "vf-unload"; }
+    if (parked) { mode = "已休眠 (保KV)"; on = "vf-unload"; }
+    else if (unloaded) { mode = "已卸载"; on = "vf-unload-full"; }
     else if (r != null && r === toReserve(VF.fast)) { mode = "高"; on = "vf-fast"; }
     else if (r != null && r === toReserve(VF.mid)) { mode = "中"; on = "vf-mid"; }
     else if (r != null && r === toReserve(VF.zero)) { mode = "低"; on = "vf-zero"; }
     else if (r != null) { mode = `预留 ${fmtNum(r)} MiB`; }
 
     card.querySelector("#vf-mode").textContent = mode;
-    for (const id of ["vf-fast", "vf-mid", "vf-zero", "vf-unload"]) {
-      card.querySelector("#" + id).dataset.on = on === id ? "1" : "0";
+    const uBtn = card.querySelector("#vf-unload");
+    const fBtn = card.querySelector("#vf-unload-full");
+    if (uBtn) uBtn.textContent = parkCap ? "卸载 (休眠)" : "卸载 (全释放)";
+    if (fBtn) fBtn.hidden = !parkCap;
+    for (const id of ["vf-fast", "vf-mid", "vf-zero", "vf-unload", "vf-unload-full"]) {
+      const b = card.querySelector("#" + id);
+      if (b) b.dataset.on = on === id ? "1" : "0";
     }
 
     const gb = (mib) => (mib != null ? `${fmtNum(mib / 1024, 1)} GB` : null);
     const freeMib = hw.gpu_mem_total != null && hw.gpu_mem_used != null
       ? (hw.gpu_mem_total - hw.gpu_mem_used) / (1024 * 1024)
       : (v.vram_free_mib ?? eng.vram_free_mib);
+    const dp = eng.device_park || {};
     const rows = [
       ["空闲显存", gb(freeMib)],
       ["专家缓存", v.expert_cache_mib != null ? `${gb(v.expert_cache_mib)} / ${gb(v.expert_cache_full_mib)}` : null],
       ["当前预留", r != null ? `${fmtNum(r)} MiB` : null],
       ["整卡占用", hw.gpu_mem_used != null ? gb(hw.gpu_mem_used / (1024 * 1024)) : null],
       ["Strata 占用", hw.gpu_strata_used != null ? gb(hw.gpu_strata_used) : null],
+      ["休眠快照", parked && dp.host_bytes ? `${fmtNum(dp.host_bytes / 1073741824, 2)} GB` : null],
       ["推理翻译", m.reasoning_translation ? (m.reasoning_translation.enabled ? `开启 (${m.reasoning_translation.backend})` : "关闭") : null],
     ].filter(([, val]) => val != null);
 
@@ -292,7 +308,9 @@
       .join("");
     const elastic = Boolean(v.elastic || eng.vram_elastic);
     card.querySelector("#vf-note").textContent = elastic
-      ? "与 revar_monitor 高/中/低 按钮双向同步；低档让出显存给 ComfyUI，卸载释放整卡。"
+      ? (parkCap
+        ? "高/中/低与 revar_monitor 同步；休眠释放显存保留进程与 KV (2-4s 秒醒)，完全卸载退出进程。"
+        : "与 revar_monitor 高/中/低 按钮双向同步；低档让出显存给 ComfyUI，卸载释放整卡。")
       : "未启用 vram_elastic，仅卸载可用。";
     const rtLink = card.querySelector("#vf-rt-link");
     rtLink.hidden = !m.reasoning_translation;

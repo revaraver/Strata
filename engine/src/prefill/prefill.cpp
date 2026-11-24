@@ -1,4 +1,5 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
+#include "strata/core/device_park.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -1107,7 +1108,7 @@ struct Alloc {
         if (base != nullptr && !spill) { ok = false; failed_bytes = bytes; return nullptr; }
         void* p = nullptr;
         const int64_t tr0 = pf_alloc_trace() ? pf_free_mib() : 0;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) { ok = false; failed_bytes = bytes; return nullptr; }
+        if (strata::core::park::allocate(&p, bytes) != cudaSuccess) { ok = false; failed_bytes = bytes; return nullptr; }
         if (pf_alloc_trace()) { tr_drop += tr0 - pf_free_mib(); tr_asked += bytes; ++tr_n; }
         spilled = true;
         owned->push_back(p);
@@ -1419,7 +1420,7 @@ struct PeerPrefill {
         if (s) cudaStreamSynchronize(s);
         ctx.reset();
         up_ring.release();
-        for (void* p : owned) cudaFree(p);
+        for (void* p : owned) strata::core::park::deallocate(p);
         if (ev_done) cudaEventDestroy(ev_done);
         if (s_out) cudaStreamSynchronize(s_out);
         for (cudaEvent_t e : ev_grp) if (e) cudaEventDestroy(e);
@@ -1800,7 +1801,7 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
     size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs (the others arrive from the other stages)
     for (int l : layers) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
     if (mine == 0) return true;
-    if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != cudaSuccess) {
+    if (strata::core::park::allocate((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != cudaSuccess) {
         (void) cudaGetLastError();
         tap_dev_ = nullptr;
         err = "the prompt staging of the DFlash2 taps does not fit in VRAM";
@@ -1816,7 +1817,7 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
 
 void Prefill::clear_taps() {
     if (tap_dev_ != nullptr) {
-        cudaFree(tap_dev_);
+        strata::core::park::deallocate(tap_dev_);
         tap_dev_ = nullptr;
     }
     tap_layers_.clear();
@@ -1847,21 +1848,21 @@ void Prefill::release() {
             if (e) cudaEventDestroy(e);
         if (impl_->ple_copied[b]) cudaEventDestroy(impl_->ple_copied[b]);
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
-        if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
+        if (b == 0 && impl_->ple_raw_dev) { (void) strata::core::park::deallocate(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
-    if (impl_->fr_xq) cudaFree(impl_->fr_xq);
-    if (impl_->fr_rec) cudaFree(impl_->fr_rec);
-    if (impl_->fr_scr) cudaFree(impl_->fr_scr);
-    if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+    if (impl_->fr_xq) strata::core::park::deallocate(impl_->fr_xq);
+    if (impl_->fr_rec) strata::core::park::deallocate(impl_->fr_rec);
+    if (impl_->fr_scr) strata::core::park::deallocate(impl_->fr_scr);
+    if (impl_->i8_rec) strata::core::park::deallocate(impl_->i8_rec);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
-    if (impl_->lm.dev) cudaFree(impl_->lm.dev);
+    if (impl_->lm.dev) strata::core::park::deallocate(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
     if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
@@ -1880,7 +1881,7 @@ void Prefill::release() {
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : impl_->cpu_wall)
         if (e) cudaEventDestroy(e);
-    for (void* p : impl_->owned) cudaFree(p);
+    for (void* p : impl_->owned) strata::core::park::deallocate(p);
 }
 
 namespace {
@@ -2415,8 +2416,8 @@ void warm_gemm_libraries(int device) {
     uint16_t *x = nullptr, *w = nullptr;
     float* y = nullptr;
     cudaStream_t st = nullptr;
-    bool ok = cudaStreamCreate(&st) == cudaSuccess && cudaMalloc((void**) &x, (size_t) T * K * 2) == cudaSuccess &&
-              cudaMalloc((void**) &w, (size_t) Nn * K * 2) == cudaSuccess && cudaMalloc((void**) &y, (size_t) T * Nn * 4) == cudaSuccess;
+    bool ok = cudaStreamCreate(&st) == cudaSuccess && strata::core::park::allocate((void**) &x, (size_t) T * K * 2) == cudaSuccess &&
+              strata::core::park::allocate((void**) &w, (size_t) Nn * K * 2) == cudaSuccess && strata::core::park::allocate((void**) &y, (size_t) T * Nn * 4) == cudaSuccess;
     if (ok) {
         Gemm gm;
         std::string err;
@@ -2430,9 +2431,9 @@ void warm_gemm_libraries(int device) {
         }
     }
     (void) cudaGetLastError();
-    if (x) cudaFree(x);
-    if (w) cudaFree(w);
-    if (y) cudaFree(y);
+    if (x) strata::core::park::deallocate(x);
+    if (w) strata::core::park::deallocate(w);
+    if (y) strata::core::park::deallocate(y);
     if (st) cudaStreamDestroy(st);
     if (prev != device) cudaSetDevice(prev);
     if (ok)
@@ -2501,7 +2502,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.hand_pieces = handoff_pipe_pieces();
     }
     if (m.tok_dev == nullptr) {
-        if (const cudaError_t e = cudaMalloc((void**) &m.tok_dev, (size_t) chunk * sizeof(int32_t)); e != cudaSuccess) {
+        if (const cudaError_t e = strata::core::park::allocate((void**) &m.tok_dev, (size_t) chunk * sizeof(int32_t)); e != cudaSuccess) {
             err = std::string("prefill: the token id buffer (") + cudaGetErrorString(e) + ")";
             return false;
         }
@@ -2604,7 +2605,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
         if (ple_compact_on() && m.ple_raw_dev == nullptr &&
-            cudaMalloc((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES) != cudaSuccess) {
+            strata::core::park::allocate((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES) != cudaSuccess) {
             m.ple_raw_dev = nullptr;
             (void) cudaGetLastError();
         }
@@ -2623,7 +2624,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
-        if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess ||
+        if (strata::core::park::allocate((void**) &m.ident_table, ident.size() * 4) != cudaSuccess ||
             cudaMemcpy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
             ok = false;
         else
@@ -2636,9 +2637,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     // the load, so the first request allocates nothing while its kernels run.  The same buffers and sizes the prompt path makes
     // (it keeps them while a chunk fits: fr_xq_rows >= T); a failure here is not an error, the prompt path then tries as before.
     if (strata::core::kfd_quiet::load_moves().first_prompt_buffers && T > 0) {
-        if (m.fr_xq == nullptr && cudaMalloc(&m.fr_xq, T * (size_t) (N / 32) * 36) == cudaSuccess) m.fr_xq_rows = (int64_t) T;
+        if (m.fr_xq == nullptr && strata::core::park::allocate(&m.fr_xq, T * (size_t) (N / 32) * 36) == cudaSuccess) m.fr_xq_rows = (int64_t) T;
         else if (m.fr_xq == nullptr) { m.fr_xq = nullptr; (void) cudaGetLastError(); }
-        if (m.i8_rec == nullptr && cudaMalloc((void**) &m.i8_rec, strata::prefill::i8grp::kRecBytes) != cudaSuccess) {
+        if (m.i8_rec == nullptr && strata::core::park::allocate((void**) &m.i8_rec, strata::prefill::i8grp::kRecBytes) != cudaSuccess) {
             m.i8_rec = nullptr;
             (void) cudaGetLastError();
         }
@@ -3403,7 +3404,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     }
     auto take = [&](size_t bytes) -> void* {
         void* p = nullptr;
-        if (!ok || cudaMalloc(&p, bytes) != cudaSuccess) { ok = false; return nullptr; }
+        if (!ok || strata::core::park::allocate(&p, bytes) != cudaSuccess) { ok = false; return nullptr; }
         pp->owned.push_back(p);
         return p;
     };
@@ -3982,8 +3983,8 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         static uint16_t* scratch = nullptr;
         static int64_t cap = 0;
         if (w->elements > cap) {
-            if (scratch) cudaFree(scratch);
-            if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
+            if (scratch) strata::core::park::deallocate(scratch);
+            if (strata::core::park::allocate((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
                 scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
             }
             cap = w->elements;
@@ -4366,7 +4367,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     for (int l : tap_layers_) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_) && l < g.n_layers - 1) tap_local_.push_back(l);
     if (!tap_local_.empty()) {
         if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
+            strata::core::park::allocate((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
             (void) cudaGetLastError();
             tap_dev_ = nullptr;
             err = "prefill: the DFlash2 tap staging does not fit in VRAM";
@@ -5410,8 +5411,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (want_sc > m.tp_ref_sc_n || want_ids > m.tp_ref_ids_n) {
                                     float* own_sc = nullptr;
                                     int32_t* own_ids = nullptr;
-                                    const bool ok = cudaMalloc((void**) &own_sc, want_sc * 4) == cudaSuccess &&
-                                                    cudaMalloc((void**) &own_ids, want_ids * 4) == cudaSuccess;
+                                    const bool ok = strata::core::park::allocate((void**) &own_sc, want_sc * 4) == cudaSuccess &&
+                                                    strata::core::park::allocate((void**) &own_ids, want_ids * 4) == cudaSuccess;
                                     if (own_sc) m.owned.push_back(own_sc);
                                     if (own_ids) m.owned.push_back(own_ids);
                                     if (!ok) {
@@ -5468,9 +5469,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static long long queries = 0, same = 0, sel_queries = 0;
                         const int64_t rows = st.idx_pooled_rows;
                         if (pooled16 == nullptr &&
-                            (cudaMalloc((void**) &pooled16, (size_t) rows * s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &ids16, (size_t) (m.T * m.cap) * 4) != cudaSuccess)) {
+                            (strata::core::park::allocate((void**) &pooled16, (size_t) rows * s.idx_dim * 4) != cudaSuccess ||
+                             strata::core::park::allocate((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
+                             strata::core::park::allocate((void**) &ids16, (size_t) (m.T * m.cap) * 4) != cudaSuccess)) {
                             err = "STRATA_IDX_FP16_CHECK: no room for its buffers";
                             return false;
                         }
@@ -6451,17 +6452,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     std::fprintf(stderr, "strata: prompt experts on our own int8 dot-product kernels (STRATA_EXPERT_I8=1)\n");
                             }
                             if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
-                                if (m.fr_xq) cudaFree(m.fr_xq);
+                                if (m.fr_xq) strata::core::park::deallocate(m.fr_xq);
                                 m.fr_xq = nullptr;
                                 m.fr_xq_rows = 0;
-                                if (cudaMalloc(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) != cudaSuccess) {
+                                if (strata::core::park::allocate(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) != cudaSuccess) {
                                     m.fr_xq = nullptr;
                                     err = "prefill: int8 experts: no memory for the activations";
                                     return false;
                                 }
                                 m.fr_xq_rows = T;
                             }
-                            if (m.i8_rec == nullptr && cudaMalloc((void**) &m.i8_rec, strata::prefill::i8grp::kRecBytes) != cudaSuccess) {
+                            if (m.i8_rec == nullptr && strata::core::park::allocate((void**) &m.i8_rec, strata::prefill::i8grp::kRecBytes) != cudaSuccess) {
                                 m.i8_rec = nullptr;
                                 err = "prefill: int8 experts: no memory for the group record";
                                 return false;
@@ -7420,12 +7421,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];
                                     if (m.fr_rec == nullptr || m.fr_xq_rows < T) {
-                                        if (m.fr_xq) cudaFree(m.fr_xq);
+                                        if (m.fr_xq) strata::core::park::deallocate(m.fr_xq);
                                         m.fr_xq = nullptr;
                                         const size_t xb = (size_t) T * (size_t) (N / 32) * 36;
-                                        if (cudaMalloc(&m.fr_xq, xb) != cudaSuccess ||
-                                            (m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
-                                            (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
+                                        if (strata::core::park::allocate(&m.fr_xq, xb) != cudaSuccess ||
+                                            (m.fr_rec == nullptr && strata::core::park::allocate((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
+                                            (m.fr_scr == nullptr && strata::core::park::allocate(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
                                             err = "prefill: few-row experts: no memory";
                                             return false;
                                         }
@@ -7681,8 +7682,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         --checks;
                         float *Rc = nullptr, *rc = nullptr;
                         uint16_t* xc = nullptr;
-                        cudaMalloc(&Rc, (size_t) T * D * 4); cudaMalloc(&rc, (size_t) T * HC * 4);
-                        cudaMalloc(&xc, (size_t) T * D * 2);
+                        strata::core::park::allocate(&Rc, (size_t) T * D * 4); strata::core::park::allocate(&rc, (size_t) T * HC * 4);
+                        strata::core::park::allocate(&xc, (size_t) T * D * 2);
                         cudaMemcpyAsync(Rc, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs);
                         gr_write(Rc, m.bo, m.inj, HC, T, m.cs);
                         strata::kernels::cvec_apply(Rc, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
@@ -7699,7 +7700,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(xa.data(), m.xn16, xa.size() * 2, cudaMemcpyDeviceToHost, m.cs);
                         cudaMemcpyAsync(xb.data(), xc, xb.size() * 2, cudaMemcpyDeviceToHost, m.cs);
                         cudaStreamSynchronize(m.cs);
-                        cudaFree(Rc); cudaFree(rc); cudaFree(xc);
+                        strata::core::park::deallocate(Rc); strata::core::park::deallocate(rc); strata::core::park::deallocate(xc);
                         std::fprintf(stderr, "strata: STRATA_CVEC_FUSE_CHECK layer %lld T %lld: R %s, rs %s, xn16 %s\n",
                                      (long long) l, (long long) T,
                                      std::memcmp(a.data(), b.data(), a.size() * 4) ? "DIFFERS" : "identical",
@@ -8153,7 +8154,7 @@ void Prefill::lm_release() {
     const core::OnDevice on_device(m.device);
     if (m.lm.dev) {
         cudaStreamSynchronize(m.cs);
-        cudaFree(m.lm.dev);
+        strata::core::park::deallocate(m.lm.dev);
     }
     m.lm.dev = nullptr;
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
@@ -8306,7 +8307,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) {
+    if (strata::core::park::allocate(&d, bytes) != cudaSuccess) {
         cudaGetLastError();
         why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
         return 0;
@@ -9036,7 +9037,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool tap_on = !tap_layers_.empty() && on_taps && segs.size() == 1 && LB == 0 && LE == L && tap_cap_ > 0;
     if (tap_on) {
         if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
+            strata::core::park::allocate((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
             (void) cudaGetLastError();
             tap_dev_ = nullptr;
             err = "prefill: the DFlash2 tap staging does not fit in VRAM";

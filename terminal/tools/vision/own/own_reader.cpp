@@ -17,6 +17,8 @@
 #include <memory>
 #include <thread>
 
+#include <fstream>
+
 namespace strata_vit {
 
 namespace {
@@ -30,6 +32,30 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     img = rest.substr(0, sp);
     out = rest.substr(sp + 1);
     return !img.empty() && !out.empty();
+}
+
+// [local_ext] "VIDF <manifest> <out>": Form-B 3D video from a manifest file listing one frame path per line.
+bool parse_vidf(const std::string& line, std::string& list_path, std::string& out) {
+    if (line.rfind("VIDF ", 0) != 0) return false;
+    const std::string rest = line.substr(5);
+    const size_t sp = rest.rfind(' ');
+    if (sp == std::string::npos || sp == 0) return false;
+    list_path = rest.substr(0, sp);
+    out = rest.substr(sp + 1);
+    return !list_path.empty() && !out.empty();
+}
+
+bool prepare_image_fixed(const ImageU8& src, const VitGeometry& g, Size2 target, PreparedImage& out, std::string& err) {
+    if (src.w <= 0 || src.h <= 0 || src.rgb.size() != (size_t) src.w * src.h * 3) { err = "the picture is empty"; return false; }
+    ImageU8 r;
+    resize_pad_ceil(src, r, target);
+    out.w = target.w;
+    out.h = target.h;
+    const size_t n = (size_t) target.w * target.h;
+    out.chw.resize(3 * n);
+    for (size_t i = 0; i < n; ++i)
+        for (int c = 0; c < 3; ++c) out.chw[c * n + i] = ((float) r.rgb[i * 3 + c] / 255.0f - g.mean[c]) / g.stdv[c];
+    return true;
 }
 
 }  // namespace
@@ -99,6 +125,13 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (fast) return fast->encode(prep, threads, rows, nx, ny, e);
         return cpu->encode(prep, threads, rows, nx, ny, e);
     };
+    auto encode_pair = [&](const PreparedImage& p0, const PreparedImage& p1, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
+#ifdef STRATA_VIT_GPU
+        if (gpu) return gpu->encode_pair(p0, p1, rows, nx, ny, e);
+#endif
+        if (fast) return fast->encode_pair(p0, p1, threads, rows, nx, ny, e);
+        return cpu->encode(p0, threads, rows, nx, ny, e);
+    };
 #ifdef STRATA_VIT_GPU
     if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
@@ -124,6 +157,75 @@ int own_reader_run(const OwnReaderOptions& o) {
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
+        {   // [local_ext] Form-B native video: VIDF <manifest_file> <output> -> SVE2 (3D temporal pairs + (t,h,w) coords)
+            std::string list_path, outv;
+            if (parse_vidf(line, list_path, outv)) {
+                const auto t0 = clock::now();
+                std::string verr;
+                std::vector<std::string> fpaths;
+                {
+                    std::ifstream lf(list_path);
+                    if (!lf) verr = "cannot open video frame list " + list_path;
+                    std::string fl;
+                    while (verr.empty() && std::getline(lf, fl)) {
+                        while (!fl.empty() && (fl.back() == '\r' || fl.back() == '\n')) fl.pop_back();
+                        if (!fl.empty()) fpaths.push_back(fl);
+                    }
+                }
+                if (verr.empty() && fpaths.empty()) verr = "video frame list is empty";
+                std::vector<float> vrows;
+                std::vector<int32_t> vpos;
+                int vnx = 0, vny = 0;
+                Size2 fixed_sz{0, 0};
+                const size_t nf = fpaths.size();
+                const size_t npairs = (nf + 1) / 2;
+                for (size_t k = 0; k < npairs && verr.empty(); ++k) {
+                    const size_t i0 = k * 2, i1 = std::min(k * 2 + 1, nf - 1);
+                    ImageU8 s0, s1;
+                    PreparedImage p0, p1;
+                    if (!image_load_file(fpaths[i0], s0, verr)) break;
+                    if (fixed_sz.w == 0) {
+                        if (!prepare_image(s0, geo, o.min_tokens, o.max_tokens, p0, verr)) break;
+                        fixed_sz = {p0.w, p0.h};
+                    } else if (!prepare_image_fixed(s0, geo, fixed_sz, p0, verr)) break;
+                    if (i1 == i0) {
+                        p1 = p0;
+                    } else {
+                        if (!image_load_file(fpaths[i1], s1, verr)) break;
+                        if (!prepare_image_fixed(s1, geo, fixed_sz, p1, verr)) break;
+                    }
+                    std::vector<float> slice;
+                    int sx = 0, sy = 0;
+                    if (!encode_pair(p0, p1, slice, sx, sy, verr)) break;
+                    if (vnx == 0) { vnx = sx; vny = sy; }
+                    const int nt = sx * sy;
+                    vrows.insert(vrows.end(), slice.begin(), slice.end());
+                    for (int j = 0; j < nt; ++j) {
+                        vpos.push_back((int32_t) k);
+                        vpos.push_back((int32_t) (j / sx));
+                        vpos.push_back((int32_t) (j % sx));
+                    }
+                }
+                const int64_t vn = (int64_t) vrows.size() / geo.out_dim;
+                if (verr.empty() && vn > 0) {
+                    FILE* vf = std::fopen(outv.c_str(), "wb");
+                    if (!vf) verr = "cannot write " + outv;
+                    if (vf) {
+                        const int32_t vhdr[6] = {0x32455653, (int32_t) vn, (int32_t) vnx, (int32_t) vny, geo.out_dim, (int32_t) nf};
+                        const bool ok = std::fwrite(vhdr, sizeof vhdr, 1, vf) == 1 &&
+                                        std::fwrite(vrows.data(), sizeof(float) * (size_t) geo.out_dim, (size_t) vn, vf) == (size_t) vn &&
+                                        std::fwrite(vpos.data(), sizeof(int32_t) * 3, (size_t) vn, vf) == (size_t) vn;
+                        std::fclose(vf);
+                        if (!ok) verr = "short write to " + outv;
+                    }
+                }
+                const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+                if (verr.empty()) std::printf("VOK %lld %lld %d %d %.0f\n", (long long) vn, (long long) nf, vnx, vny, ms);
+                else std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+        }
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = clock::now();

@@ -25,6 +25,17 @@
   color: var(--st-accent-text, var(--st-accent));
   font-weight: 600;
 }
+.vram-float .vf-full-btn {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  height: 30px;
+  opacity: 0.86;
+}
+.vram-float .vf-full-btn:hover {
+  opacity: 1;
+  border-color: var(--st-danger, #c43e1c);
+  color: var(--st-danger, #c43e1c);
+}
 .vram-float .vf-set {
   display: grid;
   grid-template-columns: auto 1fr;

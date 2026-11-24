@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
+#include "strata/core/device_park.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -5794,7 +5795,7 @@ const float* hadamard_device_signs(const float* host, int width) {
     std::lock_guard<std::mutex> lock(mu);
     float*& d = table[std::make_tuple(dev, host, width)];
     if (d == nullptr) {
-        if (cudaMalloc((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
+        if (strata::core::park::allocate((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
             cudaMemcpy(d, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
             std::fprintf(stderr, "hadamard_device_signs: %s\n", cudaGetErrorString(cudaGetLastError()));
             std::exit(1);

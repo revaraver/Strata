@@ -1,3 +1,4 @@
+#include "strata/core/device_park.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
@@ -153,7 +154,7 @@ void vram_kv_free(VramKvSlot& s) {
     int cur = s.dev;
     (void) cudaGetDevice(&cur);
     if (cur != s.dev) (void) cudaSetDevice(s.dev);
-    (void) cudaFree(s.p);
+    (void) strata::core::park::deallocate(s.p);
     if (cur != s.dev) (void) cudaSetDevice(cur);
     (void) cudaGetLastError();
     s.p = nullptr; s.cap = 0;
@@ -185,7 +186,7 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
             return nullptr;
         }
         void* p = nullptr;
-        if (cudaMalloc(&p, want) != cudaSuccess) { (void) cudaGetLastError(); why = "cudaMalloc"; return nullptr; }
+        if (strata::core::park::allocate(&p, want) != cudaSuccess) { (void) cudaGetLastError(); why = "cudaMalloc"; return nullptr; }
         auto s = std::make_unique<VramKvSlot>();
         s->p = p; s->cap = want; s->dev = dev;
         best = s.get();
@@ -1099,7 +1100,7 @@ bool conversation_park_async_begin(size_t need) {
     }
     if (a.stage != nullptr && ((a.slot == nullptr && a.cap < need) || a.dev != dev)) {
         const int cur = dev;
-        (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaSetDevice(cur);
+        (void) cudaSetDevice(a.dev); (void) strata::core::park::deallocate(a.stage); (void) cudaSetDevice(cur);
         a.stage = nullptr; a.cap = 0;
     }
     if (a.stream != nullptr && a.dev != dev) {
@@ -1130,7 +1131,7 @@ bool conversation_park_async_begin(size_t need) {
         const size_t want = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
         size_t fr = 0, tot = 0;
         if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + ((size_t) 3 << 29) ||
-            cudaMalloc((void**) &a.stage, want) != cudaSuccess) {
+            strata::core::park::allocate((void**) &a.stage, want) != cudaSuccess) {
             a.stage = nullptr;
             (void) cudaGetLastError();
             return false;
@@ -1232,7 +1233,7 @@ size_t conversation_park_vram_release_all() {
         int cur = a.dev;
         (void) cudaGetDevice(&cur);
         if (cur != a.dev) (void) cudaSetDevice(a.dev);
-        (void) cudaFree(a.stage);
+        (void) strata::core::park::deallocate(a.stage);
         if (cur != a.dev) (void) cudaSetDevice(cur);
         (void) cudaGetLastError();
         freed += a.cap;

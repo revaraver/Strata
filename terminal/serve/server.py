@@ -458,6 +458,7 @@ ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
+VISION_VIDEO_S = _timeout_env("STRATA_VISION_VIDEO_S", 900.0)   # [local_ext] Form-B SVE2 video encode timeout
 ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 
 # A stalled peer must release the request turn; 0 preserves unbounded socket waits.
@@ -738,6 +739,8 @@ class StrataEngine:
     CONTROL_WAIT_S = 300.0               # how long vram() / session_file() wait for the control lines of a batch engine
     DRAIN_TIMEOUT_S = 300.0              # how long an interrupted request waits, with no line from its engine, for DONE / BADM
     QUARANTINE_S = 600.0                 # ... and how long a slot or the control lines stay held after that with no line
+    parked = False                       # [local_ext] device-park: process & KV stay alive in RAM while GPU sleeps
+    device_park_enabled = False          # [local_ext] opt-in via env STRATA_DEVICE_PARK=1 on Windows CUDA
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
@@ -774,6 +777,8 @@ class StrataEngine:
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
+        self.parked = False              # [local_ext] device-park state
+        self.device_park_enabled = os.name == "nt" and (env or os.environ).get("STRATA_DEVICE_PARK") == "1"
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
@@ -1179,6 +1184,7 @@ class StrataEngine:
         """Release GPU/RAM between requests, retaining the spawn config for automatic reloading."""
         self.close()
         self.unloaded = True
+        self.parked = False
 
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
@@ -1319,6 +1325,46 @@ class StrataEngine:
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
+
+    def device_command(self, command: str, reserve_mib=None, timeout: float = 120.0) -> dict:
+        """[local_ext] PARK / WAKE [reserve_mib] with exclusive control; updates self.parked & self.info."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            cmd = command + (f" {int(reserve_mib)}" if command == "WAKE" and reserve_mib is not None else "")
+            self.proc.stdin.write(cmd + "\n")
+            self.proc.stdin.flush()
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer " + command) from None
+                if line is None:
+                    raise EngineDied("the engine ended during " + command)
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or f"the engine refused {command}")
+                prefix = line.split(" ", 1)[0]
+                if prefix not in ("VRAM", command):
+                    if time.time() > deadline:
+                        raise EngineDied("the engine did not answer " + command)
+                    continue
+                out = {}
+                for field in line.split()[1:]:
+                    k, _, v = field.partition("=")
+                    try:
+                        out[k] = float(v) if "." in v else int(v)
+                    except ValueError:
+                        out[k] = v
+                if prefix == "VRAM":
+                    self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                    self.info["vram"] = out
+                    continue
+                self.parked = bool(out.get("parked"))
+                self.info["device_park"] = out
+                self.info.setdefault("vram", {}).update(parked=self.parked, vram_free_mib=out.get("vram_free_mib"))
+                return out
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -3243,13 +3289,25 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
+    @staticmethod
+    def _vidf_key(source: str) -> str:
+        manifest = source[len("vidf:"):]
+        st = os.stat(manifest)
+        return hashlib.sha256(f"vidf|{manifest}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:32]
+
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                for src in sources:
+                    if isinstance(src, str) and src.startswith("vidf:"):
+                        k = self._vidf_key(src)
+                    else:
+                        k = hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32]
+                    if k not in self.cache:
+                        return False
+                return True
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
@@ -3362,6 +3420,8 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
+        if isinstance(source, str) and source.startswith("vidf:"):
+            return self._encode_video_manifest(source, keep)
         data = self.normalize(source if isinstance(source, bytes) else self.load(source))
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
@@ -3392,6 +3452,42 @@ class Vision:
             self.warn_if_over_limit(self.cache[key][1])
             held = {str(p) for p in keep} | {str(out)}
             for old in list(self.cache):                               # oldest first, but never one still in use
+                if len(self.cache) <= 64:
+                    break
+                if str(self.cache[old][0]) not in held:
+                    self.cache.pop(old)[0].unlink(missing_ok=True)
+            return self.cache[key]
+
+    def _encode_video_manifest(self, source: str, keep=()) -> tuple[Path, int]:
+        """[local_ext] Form-B 3D video: VIDF <manifest> <out> -> SVE2 embeddings + 3D (t,h,w) coords."""
+        manifest = source[len("vidf:"):]
+        key = self._vidf_key(source)
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()
+            if key in self.cache:
+                self.cache[key] = self.cache.pop(key)
+                return self.cache[key]
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the picture reader is not running")
+            out = self.dir / f"{key}.sve"
+            self.proc.stdin.write(f"VIDF {manifest} {out.name}\n")
+            self.proc.stdin.flush()
+            try:
+                line = self._readline(VISION_VIDEO_S, "the video could not be encoded").strip()
+            except RuntimeError as e:
+                self.stopped = True
+                raise ValueError(str(e)) from None
+            if not line.startswith("VOK"):
+                msg = line[4:] if line.startswith("ERR") else "the vision encoder stopped"
+                if "expected: ENC" in msg:
+                    self.supports_vidf = False
+                raise ValueError("the video could not be read: " + msg)
+            parts = line.split()
+            ntok = int(parts[1])
+            self.cache[key] = (out, ntok)
+            held = {str(p) for p in keep} | {str(out)}
+            for old in list(self.cache):
                 if len(self.cache) <= 64:
                     break
                 if str(self.cache[old][0]) not in held:
@@ -4675,10 +4771,20 @@ class Service:
                              "card's temperature and power, and the log; a request after "
                              f"{self.FATAL_GPU_WINDOW_S / 60:g} minutes tries again")
 
+    def _wake_device(self):
+        """[local_ext] Caller holds self.fifo. Resume a parked engine in-place (2-4s, same PID, KV intact)."""
+        if not getattr(self.engine, "parked", False):
+            return
+        reserve = ((self.vram_reserve or 0) + self.vision.elastic_mib) if self.vision_held else (
+            self.vram_reserve if self.vram_reserve_asked else None)
+        out = self.engine.device_command("WAKE", reserve)
+        print(f"[strata] device resumed in {out.get('ms')} ms; same engine process, KV preserved", flush=True)
+
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
         if self.loaded() and not self._vision_down():
+            self._wake_device()
             return
         hook_failed = None
         if self.before_load:
@@ -4749,6 +4855,7 @@ class Service:
                 raise EngineDied(f"the vision encoder failed to start: {e}") from e
             vision_started = True
         if self.loaded():
+            self._wake_device()
             return
         if getattr(self.engine, "unloaded", False):
             print("[strata] loading the model again (it was unloaded) ...", flush=True)
@@ -4800,8 +4907,16 @@ class Service:
                 self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
                 return {"status": "not loaded", "reserve_mib": reserve_mib,
                         "note": "applied when the model loads"}
+            target_reserve = ((reserve_mib or 0) + self.vision.elastic_mib) if self.vision_held else reserve_mib
+            if getattr(self.engine, "parked", False):
+                out_w = self.engine.device_command("WAKE", target_reserve)
+                self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
+                vinfo = dict(self.engine.info.get("vram") or out_w)
+                if device is None:
+                    print(f"[strata] VRAM wake: {vinfo.get('vram_free_mib')} MiB free, expert cache {vinfo.get('expert_cache_mib')} MiB", flush=True)
+                    return {"status": "ok", **vinfo}
             # an elastic encoder that runs keeps its VRAM on top of the asked reserve
-            out = self.engine.vram(((reserve_mib or 0) + self.vision.elastic_mib) if self.vision_held else reserve_mib, device=device)
+            out = self.engine.vram(target_reserve, device=device)
             self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
             print(f"[strata] VRAM: {out.get('vram_free_mib')} MiB free, expert cache {out.get('expert_cache_mib')} of "
                   f"{out.get('expert_cache_full_mib')} MiB ({out.get('expert_slots')} experts)", flush=True)
@@ -4823,7 +4938,7 @@ class Service:
         """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy)."""
         # a request is on its way: the idle thread must not unload between this and the request's own start
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down():
+        if self.loaded() and not self._vision_down() and not getattr(self.engine, "parked", False):
             return
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
@@ -4872,19 +4987,20 @@ class Service:
         finally:
             self.fifo.release()
 
-    def unload_waiting(self, wait_s: float) -> str:
+    def unload_waiting(self, wait_s: float, full: bool = False) -> str:
         """#1997: unload(), but a running or queued request is waited for (up to wait_s) instead of answering "busy":
         a peer server that needs this GPU can then free the card on the server's terms.  "busy" after wait_s."""
         deadline = time.monotonic() + max(0.0, wait_s)
         while True:
-            r = self.unload()
+            r = self.unload(full=full)
             if r != "busy" or time.monotonic() >= deadline:
                 return r
             time.sleep(0.25)
 
-    def unload(self, idle_for: float | None = None) -> str:
-        """Stop the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, or
-        with idle_for: one ran more recently than that) or "unsupported"."""
+    def unload(self, idle_for: float | None = None, full: bool = False) -> str:
+        """Stop or park the engine between requests: "unloaded", "not loaded", "busy" or "unsupported".
+        [local_ext] With STRATA_DEVICE_PARK=1, default unload parks GPU pages into locked RAM (same PID, KV intact);
+        pass full=True (?full=1) to exit the engine process completely."""
         if not hasattr(self.engine, "unload"):
             return "unsupported"
         if not self.fifo.acquire(blocking=False):
@@ -4898,6 +5014,16 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
+            if not full and getattr(self.engine, "device_park_enabled", False):
+                if self.vision is not None and hasattr(self.vision, "unload") and self.vision.alive():
+                    self.vision.unload()
+                self.vision_held = False
+                if getattr(self.engine, "parked", False):
+                    return "unloaded"
+                out = self.engine.device_command("PARK")
+                print(f"[strata] device parked in {out.get('ms')} ms; {int(out.get('host_bytes', 0)) >> 20} MiB locked RAM, "
+                      "same engine process, KV preserved", flush=True)
+                return "unloaded"
             self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
@@ -5067,7 +5193,7 @@ class Service:
             state = "reading"
         elif s.get("busy"):
             state = "generating"
-        elif not self.loaded():
+        elif not self.loaded() or getattr(self.engine, "parked", False):
             state = "unloaded"
         else:
             state = "idle"
@@ -5106,6 +5232,8 @@ class Service:
                   # #4636: the engine process generation; a history record from an earlier one is from before a restart, so its
                   # KV cache is gone and the Context gauge must not show it as cached
                   "gen": getattr(self.engine, "gen", None),
+                  "parked": bool(getattr(self.engine, "parked", False)),
+                  "device_park_enabled": bool(getattr(self.engine, "device_park_enabled", False)),
                   **dict(getattr(self.engine, "info", {}) or {})}
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
@@ -5189,7 +5317,9 @@ class Service:
         images = self.has_vision()
         return {
             "service": "strata", "model": self.model,
-            "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
+            "loaded": self.loaded() and not getattr(self.engine, "parked", False),
+            "parked": bool(getattr(self.engine, "parked", False)),
+            "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -5341,7 +5471,8 @@ class Service:
         if self.reasoning_translation is not None:
             messages = self.reasoning_translation.restore_messages(messages)
         messages, self.last_video_stats = _local_video.expand_video_parts(
-            messages, self.video_cfg, log=lambda line: print(line, flush=True))
+            messages, self.video_cfg, log=lambda line: print(line, flush=True),
+            native_ok=getattr(self.vision, "supports_vidf", True) if self.vision is not None else False)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
@@ -7455,13 +7586,15 @@ def make_handler(svc: Service):
                 return
             if path == "/unload":                            # give the GPU back now (between requests)
                 try:
-                    wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],
-                                         svc.UNLOAD_WAIT_S)
-                    r = svc.unload_waiting(wait_s) if wait_s else svc.unload()
-                except EngineStuck as e:
+                    qs = parse_qs(urlsplit(self.path).query)
+                    wait_s = unload_wait(qs.get("wait", [None])[0], svc.UNLOAD_WAIT_S)
+                    full = (qs.get("full", [""])[0] or "").lower() in ("1", "true", "yes")
+                    r = svc.unload_waiting(wait_s, full=full) if wait_s else svc.unload(full=full)
+                except (EngineStuck, EngineDied, ValueError) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                self._json(409 if r == "busy" else 200, {"status": r})
+                parked = bool(getattr(svc.engine, "parked", False))
+                self._json(409 if r == "busy" else 200, {"status": r, "parked": parked, "full": full})
                 return
             if path == "/load":                              # load now, e.g. ahead of a request
                 try:
@@ -7508,9 +7641,10 @@ def make_handler(svc: Service):
                         self._json(404, {"error": {"message": "model not found"}})
                         return
                     if path == "/v1/unload":
-                        wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],
-                                             svc.UNLOAD_WAIT_S)
-                        result = svc.unload_waiting(wait_s) if wait_s else svc.unload()
+                        qs = parse_qs(urlsplit(self.path).query)
+                        wait_s = unload_wait(qs.get("wait", [None])[0], svc.UNLOAD_WAIT_S)
+                        full = bool(req.get("full")) or (qs.get("full", [""])[0] or "").lower() in ("1", "true", "yes")
+                        result = svc.unload_waiting(wait_s, full=full) if wait_s else svc.unload(full=full)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
                     else:

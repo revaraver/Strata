@@ -1,3 +1,4 @@
+#include "strata/core/device_park.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
@@ -205,7 +206,7 @@ VramSlot* vram_slot_for(size_t n, int dev) {
         size_t fr = 0, tot = 0;
         if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > n + ((size_t) 3 << 29)) {
             VramSlot x;
-            if (cudaMalloc(&x.p, n) == cudaSuccess) { x.n = n; x.dev = dev; v.s.push_back(x); return &v.s.back(); }
+            if (strata::core::park::allocate(&x.p, n) == cudaSuccess) { x.n = n; x.dev = dev; v.s.push_back(x); return &v.s.back(); }
         }
         (void) cudaGetLastError();
     }
@@ -247,12 +248,12 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     (void) cudaGetDevice(&dev);
     if (a.stage != nullptr && (a.cap < total || a.dev != dev)) {
         const int cur = dev;
-        (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) cudaSetDevice(cur);
+        (void) cudaSetDevice(a.dev); (void) strata::core::park::deallocate(a.stage); (void) cudaFreeHost(a.host); (void) cudaSetDevice(cur);
         a.stage = a.host = nullptr; a.cap = 0;
     }
     if (a.stage == nullptr) {
-        if (cudaMalloc(&a.stage, total) == cudaSuccess && cudaMallocHost(&a.host, total) == cudaSuccess) { a.cap = total; a.dev = dev; }
-        else { if (a.stage) (void) cudaFree(a.stage); if (a.host) (void) cudaFreeHost(a.host); a.stage = a.host = nullptr; }
+        if (strata::core::park::allocate(&a.stage, total) == cudaSuccess && cudaMallocHost(&a.host, total) == cudaSuccess) { a.cap = total; a.dev = dev; }
+        else { if (a.stage) (void) strata::core::park::deallocate(a.stage); if (a.host) (void) cudaFreeHost(a.host); a.stage = a.host = nullptr; }
         (void) cudaGetLastError();
         if (a.stage == nullptr) return 0;
     }
@@ -330,14 +331,14 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         (void) cudaGetDevice(&dev);
         if (a.stage != nullptr && (a.cap < c.gdn.size() || a.dev != dev)) {
             const int cur = dev;
-            (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
+            (void) cudaSetDevice(a.dev); (void) strata::core::park::deallocate(a.stage); (void) cudaFreeHost(a.host);
             (void) cudaStreamDestroy(a.stream); (void) cudaSetDevice(cur);
             a.stage = a.host = nullptr; a.stream = nullptr; a.cap = 0;
         }
         if (a.stage == nullptr) {
-            if (cudaMalloc(&a.stage, c.gdn.size()) == cudaSuccess && cudaMallocHost(&a.host, c.gdn.size()) == cudaSuccess &&
+            if (strata::core::park::allocate(&a.stage, c.gdn.size()) == cudaSuccess && cudaMallocHost(&a.host, c.gdn.size()) == cudaSuccess &&
                 cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) == cudaSuccess) { a.cap = c.gdn.size(); a.dev = dev; }
-            else { if (a.stage) (void) cudaFree(a.stage); if (a.host) (void) cudaFreeHost(a.host); a.stage = a.host = nullptr; }
+            else { if (a.stage) (void) strata::core::park::deallocate(a.stage); if (a.host) (void) cudaFreeHost(a.host); a.stage = a.host = nullptr; }
         }
         (void) cudaGetLastError();
         const auto q0 = std::chrono::steady_clock::now();

@@ -65,6 +65,8 @@ public:
 
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    // [local_ext] Form-B 3D video: fuse two adjacent frames via v.patch_embd.weight + .1 (temporal_patch_size=2).
+    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;

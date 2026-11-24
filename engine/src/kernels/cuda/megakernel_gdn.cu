@@ -4,6 +4,7 @@
 // src/kernels/cuda/megakernel_gdn.cu - Per-layer persistent GDN dense chain for RDNA3/4 (STRATA_MEGAKERNEL=1).
 // Ported from MIT Strata-rdna3 (nicejunjie/Strata-rdna3) with CU-count-safe persistent grid sizing (12..96 CUs)
 // and WDDM-safe 150 ms wall_clock64() spin guards (rdna3_wddm_guard.hpp).
+#include "strata/core/device_park.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -565,7 +566,7 @@ void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, in
 
 unsigned* mk_counters_alloc() {
     unsigned* p = nullptr;
-    if (cudaMalloc((void**) &p, 64) != cudaSuccess) return nullptr;
+    if (strata::core::park::allocate((void**) &p, 64) != cudaSuccess) return nullptr;
     cudaMemset(p, 0, 64);
     return p;
 }

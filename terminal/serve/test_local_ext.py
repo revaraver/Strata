@@ -120,16 +120,26 @@ class TestVideoFormA(unittest.TestCase):
             {"type": "text", "text": "hi"},
             {"type": "video_url", "video_url": {"url": "dummy.mp4"}, "fps": 1.0},
         ]}]
-        fake_frames = (["/tmp/f1.jpg", "/tmp/f2.jpg"], {"frames": 2, "duration_s": 2.0, "fps": 1.0,
-                                                       "tokens_per_frame": 100, "video_tokens": 200, "extracted": True})
-        with mock.patch.object(video, "frames", return_value=fake_frames):
-            expanded, stats = video.expand_video_parts(msgs, {})
-        self.assertEqual(len(stats), 1)
-        parts = expanded[0]["content"]
-        self.assertEqual(parts[1], {"type": "text", "text": "t=00:00"})
-        self.assertEqual(parts[2], {"type": "image", "source": "/tmp/f1.jpg"})
-        self.assertEqual(parts[3], {"type": "text", "text": "t=00:01"})
-        self.assertEqual(parts[4], {"type": "image", "source": "/tmp/f2.jpg"})
+        with tempfile.TemporaryDirectory() as td:
+            f1, f2 = str(Path(td) / "f1.jpg"), str(Path(td) / "f2.jpg")
+            fake_frames = ([f1, f2], {"frames": 2, "duration_s": 2.0, "fps": 1.0,
+                                      "tokens_per_frame": 100, "video_tokens": 200, "extracted": True})
+            with mock.patch.object(video, "frames", return_value=fake_frames):
+                # Form A fallback (native_ok=False)
+                expanded_a, stats_a = video.expand_video_parts(msgs, {}, native_ok=False)
+                # Form B native 3D SVE2 (native_ok=True)
+                expanded_b, stats_b = video.expand_video_parts(msgs, {}, native_ok=True)
+            self.assertEqual(len(stats_a), 1)
+            parts_a = expanded_a[0]["content"]
+            self.assertEqual(parts_a[1], {"type": "text", "text": "t=00:00"})
+            self.assertEqual(parts_a[2], {"type": "image", "source": f1})
+            self.assertEqual(parts_a[3], {"type": "text", "text": "t=00:01"})
+            self.assertEqual(parts_a[4], {"type": "image", "source": f2})
+            self.assertTrue(stats_b[0]["native"])
+            parts_b = expanded_b[0]["content"]
+            self.assertEqual(parts_b[2]["type"], "image")
+            self.assertTrue(parts_b[2]["source"].startswith("vidf:"))
+            self.assertTrue(Path(parts_b[2]["source"][5:]).read_text(encoding="utf-8").splitlines() == [f1, f2])
 
 
 class TestTranslationAndMonitor(unittest.TestCase):
@@ -371,6 +381,91 @@ class TestThinkingHotApplyAndHistoryMeta(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+
+class TestDeviceParkLifecycle(unittest.TestCase):
+    def test_unload_parks_by_default_and_full_exits(self):
+        tok = server.ByteTokenizer()
+        tpl = server.ChatTemplate(server.ROOT / "serve" / "chat_template.jinja")
+        eng = server.MockEngine(tok, ["hello"])
+        eng.device_park_enabled = True
+        eng.parked = False
+        eng._alive = True
+        eng.unloaded = False
+        eng.info = {"vram_elastic": 1, "vram": {"elastic": True, "reserve_mib": 4096}}
+        cmds = []
+
+        def alive():
+            return eng._alive
+
+        def unload():
+            eng._alive = False
+            eng.unloaded = True
+            eng.parked = False
+            cmds.append(("EXIT", None))
+
+        def device_command(command, reserve_mib=None, timeout=120.0):
+            cmds.append((command, reserve_mib))
+            if command == "PARK":
+                eng.parked = True
+                out = {"parked": 1, "host_bytes": 8 << 30, "vram_free_mib": 42000, "ms": 3800.0}
+            else:
+                eng.parked = False
+                out = {"parked": 0, "host_bytes": 0, "vram_free_mib": 14000, "ms": 2500.0}
+                eng.info["vram"] = {"reserve_mib": reserve_mib or 4096, "vram_free_mib": 14000, "expert_cache_mib": 25000}
+            eng.info["device_park"] = out
+            return out
+
+        def vram(reserve_mib=None, timeout=120.0, device=None):
+            cmds.append(("VRAM", reserve_mib))
+            return {"reserve_mib": reserve_mib, "vram_free_mib": 14000, "expert_cache_mib": 25000}
+
+        eng.alive = alive
+        eng.unload = unload
+        eng.device_command = device_command
+        eng.vram = vram
+
+        svc = server.Service(eng, tok, tpl, model_name="mock-park")
+        httpd = server.serve(svc, host="127.0.0.1", port=0)
+        port = httpd.server_address[1]
+        try:
+            base = f"http://127.0.0.1:{port}"
+            req = urllib.request.Request(f"{base}/unload", data=b"{}", headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=2) as r:
+                res = json.loads(r.read())
+            self.assertEqual(res["status"], "unloaded")
+            self.assertTrue(res["parked"])
+            self.assertTrue(eng.alive())
+            self.assertEqual(svc.metrics()["live"]["state"], "unloaded")
+            self.assertTrue(svc.metrics()["engine"]["parked"])
+
+            # /v1/vram wakes a parked engine in-place
+            out = svc.vram(16384)
+            self.assertEqual(out["status"], "ok")
+            self.assertFalse(eng.parked)
+            self.assertEqual(cmds, [("PARK", None), ("WAKE", 16384)])
+
+            # /unload?full=1 exits the engine process
+            req_f = urllib.request.Request(f"{base}/unload?full=1", data=b"{}", headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req_f, timeout=2) as r:
+                res_f = json.loads(r.read())
+            self.assertEqual(res_f["status"], "unloaded")
+            self.assertFalse(res_f["parked"])
+            self.assertFalse(eng.alive())
+            self.assertEqual(cmds[-1], ("EXIT", None))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class TestFormBVideo(unittest.TestCase):
+    def test_native_plan_doubles_frame_budget_and_builds_vidf_manifest(self):
+        from serve.local_ext import video
+        cfg_a = video._cfg({"native": False, "max_video_tokens": 2000, "fps": 10.0, "max_frames": 64, "max_side": 560})
+        cfg_b = video._cfg({"native": True, "max_video_tokens": 2000, "fps": 10.0, "max_frames": 64, "max_side": 560})
+        _, na, _ = video.plan(10.0, 560, 560, {}, cfg_a)
+        _, nb, _ = video.plan(10.0, 560, 560, {}, cfg_b)
+        self.assertEqual(nb, na * 2)
 
 
 if __name__ == "__main__":

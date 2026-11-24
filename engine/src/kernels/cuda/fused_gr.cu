@@ -1,4 +1,5 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
+#include "strata/core/device_park.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -4589,7 +4590,7 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
     const size_t bytes = h_down.size() * 2 + h_up.size() * 2 + h_inj.size() * 2 +
                          (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() + nv * n_set) * 4 + 32 * 256;
     uint8_t* base = nullptr;
-    if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
+    if (strata::core::park::allocate((void**) &base, bytes) != cudaSuccess) {
         cudaGetLastError();
         why[0] = "no room for the check (" + std::to_string(bytes >> 20) + " MiB)";
         if (chk70) {
@@ -4719,7 +4720,7 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
         cudaStreamSynchronize(st);
         cudaStreamDestroy(st);
     }
-    cudaFree(base);
+    strata::core::park::deallocate(base);
     cudaGetLastError();
     if (!ok) ok_variant[2] = ok_variant[3] = false;
     return ok;
@@ -5179,11 +5180,11 @@ void fused_gr_persist_init() {
     }
 #endif
     const int mp = prop.multiProcessorCount;   // only for the confirmation line (WGPs on RDNA)
-    bool ok = cudaMalloc((void**) &st.part, (size_t) kFusedGrMaxT * hcp::NR * hcp::NB * sizeof(float)) == cudaSuccess &&
-              cudaMalloc((void**) &st.ssp, (size_t) kFusedGrMaxT * hcp::NB * sizeof(float)) == cudaSuccess &&
-              cudaMalloc((void**) &st.bar, 64 * sizeof(unsigned)) == cudaSuccess &&
-              cudaMalloc((void**) &st.partd, (size_t) kFusedGrMaxT * hcp::NR * hcp::NB * sizeof(double)) == cudaSuccess &&
-              cudaMalloc((void**) &st.sspd, (size_t) kFusedGrMaxT * hcp::NB * sizeof(double)) == cudaSuccess &&
+    bool ok = strata::core::park::allocate((void**) &st.part, (size_t) kFusedGrMaxT * hcp::NR * hcp::NB * sizeof(float)) == cudaSuccess &&
+              strata::core::park::allocate((void**) &st.ssp, (size_t) kFusedGrMaxT * hcp::NB * sizeof(float)) == cudaSuccess &&
+              strata::core::park::allocate((void**) &st.bar, 64 * sizeof(unsigned)) == cudaSuccess &&
+              strata::core::park::allocate((void**) &st.partd, (size_t) kFusedGrMaxT * hcp::NR * hcp::NB * sizeof(double)) == cudaSuccess &&
+              strata::core::park::allocate((void**) &st.sspd, (size_t) kFusedGrMaxT * hcp::NB * sizeof(double)) == cudaSuccess &&
               cudaMemset(st.bar, 0, 64 * sizeof(unsigned)) == cudaSuccess;
     if (!ok) {
         cudaGetLastError();
@@ -5210,12 +5211,12 @@ void fused_gr_persist_init() {
     for (auto& x : wi) x = bf(0.02f * nd(rng));
     float *dR, *dbo, *dinj, *dwn, *dxn, *dlo, *drs, *dio, *dmix;
     uint16_t *dwd, *dwu, *dwi;
-    cudaMalloc((void**) &dR, R.size() * 4); cudaMalloc((void**) &dbo, bo.size() * 4);
-    cudaMalloc((void**) &dinj, inj.size() * 4); cudaMalloc((void**) &dwn, wn.size() * 4);
-    cudaMalloc((void**) &dxn, (size_t) TM * D * 4); cudaMalloc((void**) &dlo, (size_t) TM * LR * 4);
-    cudaMalloc((void**) &drs, (size_t) TM * HC * 4); cudaMalloc((void**) &dio, (size_t) TM * HC * 4);
-    cudaMalloc((void**) &dmix, (size_t) TM * N * 4);
-    cudaMalloc((void**) &dwd, wd.size() * 2); cudaMalloc((void**) &dwu, wu.size() * 2); cudaMalloc((void**) &dwi, wi.size() * 2);
+    strata::core::park::allocate((void**) &dR, R.size() * 4); strata::core::park::allocate((void**) &dbo, bo.size() * 4);
+    strata::core::park::allocate((void**) &dinj, inj.size() * 4); strata::core::park::allocate((void**) &dwn, wn.size() * 4);
+    strata::core::park::allocate((void**) &dxn, (size_t) TM * D * 4); strata::core::park::allocate((void**) &dlo, (size_t) TM * LR * 4);
+    strata::core::park::allocate((void**) &drs, (size_t) TM * HC * 4); strata::core::park::allocate((void**) &dio, (size_t) TM * HC * 4);
+    strata::core::park::allocate((void**) &dmix, (size_t) TM * N * 4);
+    strata::core::park::allocate((void**) &dwd, wd.size() * 2); strata::core::park::allocate((void**) &dwu, wu.size() * 2); strata::core::park::allocate((void**) &dwi, wi.size() * 2);
     cudaMemcpy(dbo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dinj, inj.data(), inj.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dwn, wn.data(), wn.size() * 4, cudaMemcpyHostToDevice);
@@ -5276,8 +5277,8 @@ void fused_gr_persist_init() {
         if (r != 0) break;
         max_t = T;
     }
-    cudaFree(dR); cudaFree(dbo); cudaFree(dinj); cudaFree(dwn); cudaFree(dxn); cudaFree(dlo); cudaFree(drs);
-    cudaFree(dio); cudaFree(dmix); cudaFree(dwd); cudaFree(dwu); cudaFree(dwi);
+    strata::core::park::deallocate(dR); strata::core::park::deallocate(dbo); strata::core::park::deallocate(dinj); strata::core::park::deallocate(dwn); strata::core::park::deallocate(dxn); strata::core::park::deallocate(dlo); strata::core::park::deallocate(drs);
+    strata::core::park::deallocate(dio); strata::core::park::deallocate(dmix); strata::core::park::deallocate(dwd); strata::core::park::deallocate(dwu); strata::core::park::deallocate(dwi);
     cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
     cudaDeviceSynchronize();
     cudaGetLastError();

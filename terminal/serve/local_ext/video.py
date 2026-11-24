@@ -24,6 +24,7 @@ DEFAULTS = {
     "ffmpeg": "ffmpeg",
     "ffprobe": "ffprobe",
     "timeout_s": 180,
+    "native": True,
 }
 
 _CACHE_ROOT = Path(tempfile.gettempdir())
@@ -106,7 +107,8 @@ def plan(duration: float, w: int, h: int, item: dict, cfg: dict) -> tuple[float,
     max_side = int(item.get("max_side") or cfg["max_side"])
     max_frames = int(item.get("max_frames") or cfg["max_frames"])
     per = tokens_per_frame(w, h, max_side)
-    by_budget = max(1, budget // per)
+    # Form-B native 3D pairs fuse 2 frames per temporal slice (temporal_patch_size=2) -> 2x frame capacity
+    by_budget = max(2, 2 * (budget // per)) if cfg.get("native") else max(1, budget // per)
     by_fps = max(1, int(fps * duration))
     n = min(by_budget, by_fps, max_frames)
     return (n / duration if duration > 0 else fps), n, max_side
@@ -184,8 +186,28 @@ def frames(src: str, item: dict, vcfg: dict | None, log=None) -> tuple[list[str]
     return paths, stats
 
 
-def expand_video_parts(messages: list, vcfg: dict | None = None, log=None) -> tuple[list, list]:
-    """Replace video parts in message content lists with timestamped image parts."""
+def native_parts(src: str, item: dict, vcfg: dict | None, log=None) -> tuple[list, dict]:
+    """Form-B native 3D video: extract cached frames, write UTF-8 manifest, hand 'vidf:<manifest>' to strata-vision.
+    Adjacent frame pairs fuse via v.patch_embd.weight + .1 into SVE2 with true 3D (t, h, w) M-RoPE positions."""
+    paths, stats = frames(src, item, vcfg, log)
+    manifest = Path(paths[0]).parent / "frames.txt"
+    manifest.write_text("\n".join(paths) + "\n", encoding="utf-8")
+    dur, n, fps, per = stats["duration_s"], len(paths), stats["fps"], stats["tokens_per_frame"]
+    est = -(-n // 2) * per
+    header = (f"[video: {dur:.0f} s, {n} frames at {fps:.2f} fps; temporal positions are carried by "
+              f"3D M-RoPE (SVE2), t=0 s at the first frame]")
+    parts = [
+        {"type": "text", "text": header},
+        {"type": "image", "source": f"vidf:{manifest}"},
+    ]
+    stats = {**stats, "video_tokens": est, "native": True, "manifest": str(manifest)}
+    if log:
+        log(f"[strata] video (native Form-B SVE2): {n} frames -> {-(-n // 2)} 3D temporal slices (~{est} tokens)")
+    return parts, stats
+
+
+def expand_video_parts(messages: list, vcfg: dict | None = None, log=None, native_ok: bool = True) -> tuple[list, list]:
+    """Replace video parts with Form-B SVE2 (when native enabled & supported) or Form-A timestamped frames."""
     has_video = any(
         isinstance(m, dict) and isinstance(m.get("content"), list)
         and any(isinstance(i, dict) and _video_source(i) is not None for i in m["content"])
@@ -194,6 +216,7 @@ def expand_video_parts(messages: list, vcfg: dict | None = None, log=None) -> tu
     if not has_video:
         return messages, []
     _drop_stale_cache()
+    use_native = bool(_cfg(vcfg).get("native")) and bool(native_ok)
     all_stats, out_messages = [], []
     for m in messages:
         content = m.get("content") if isinstance(m, dict) else None
@@ -205,6 +228,11 @@ def expand_video_parts(messages: list, vcfg: dict | None = None, log=None) -> tu
             src = _video_source(item) if isinstance(item, dict) else None
             if src is None:
                 parts.append(item)
+                continue
+            if use_native:
+                vp, stats = native_parts(src, item, vcfg, log)
+                parts.extend(vp)
+                all_stats.append(stats)
                 continue
             paths, stats = frames(src, item, vcfg, log)
             all_stats.append(stats)

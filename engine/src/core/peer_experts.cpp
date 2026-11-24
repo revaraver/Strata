@@ -1,4 +1,5 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
+#include "strata/core/device_park.hpp"
 #include "strata/core/peer_experts.hpp"
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
@@ -112,7 +113,7 @@ bool p2p_copies_data(int device) {
     bool ok = true, tested = true;
     for (int k = 0; k < 2 && tested; ++k) {
         On on(dev[k]);
-        if (cudaMalloc((void**) &d[k], kN * 4) != cudaSuccess ||
+        if (strata::core::park::allocate((void**) &d[k], kN * 4) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st[k], cudaStreamNonBlocking) != cudaSuccess) {
             cudaGetLastError();
             tested = false;
@@ -140,7 +141,7 @@ bool p2p_copies_data(int device) {
     for (int k = 0; k < 2; ++k) {
         On on(dev[k]);
         if (st[k] != nullptr) cudaStreamDestroy(st[k]);
-        if (d[k] != nullptr) cudaFree(d[k]);
+        if (d[k] != nullptr) strata::core::park::deallocate(d[k]);
     }
     if (!tested) { cudaGetLastError(); return false; }
     if (!ok) return false;
@@ -164,15 +165,15 @@ void PeerExperts::close() {
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
         cache_.close();
-        if (d_x_) cudaFree(d_x_);
-        if (d_out_) cudaFree(d_out_);
-        if (d_meta_) cudaFree(d_meta_);
-        if (d_q8_) cudaFree(d_q8_);
-        if (d_scratch_) cudaFree(d_scratch_);
+        if (d_x_) strata::core::park::deallocate(d_x_);
+        if (d_out_) strata::core::park::deallocate(d_out_);
+        if (d_meta_) strata::core::park::deallocate(d_meta_);
+        if (d_q8_) strata::core::park::deallocate(d_q8_);
+        if (d_scratch_) strata::core::park::deallocate(d_scratch_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
-        if (d_gate_vals_) cudaFree(d_gate_vals_);
+        if (d_gate_vals_) strata::core::park::deallocate(d_gate_vals_);
         if (h_gate_) cudaFreeHost((void*) h_gate_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (stream_) cudaStreamDestroy(stream_);
@@ -250,11 +251,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         ck(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
         ck(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
-        ck(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err) &&
-        ck(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err) &&
-        ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
-        ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activations", err) &&
-        ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
+        ck(strata::core::park::allocate((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err) &&
+        ck(strata::core::park::allocate((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err) &&
+        ck(strata::core::park::allocate(&d_meta_, sizeof(Meta)), "plan", err) &&
+        ck(strata::core::park::allocate((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activations", err) &&
+        ck(strata::core::park::allocate(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
     if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
         d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
@@ -505,7 +506,7 @@ volatile int32_t* PeerExperts::set_overlap_gate(std::atomic<int32_t>* landed, st
         for (size_t i = 0; i < iota.size(); ++i) iota[i] = (int32_t) i;
         int32_t* vals = nullptr;
         void* hp = nullptr;
-        if (cudaMalloc((void**) &vals, iota.size() * 4) == cudaSuccess &&
+        if (strata::core::park::allocate((void**) &vals, iota.size() * 4) == cudaSuccess &&
             cudaMemcpy(vals, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaHostAlloc(&hp, 64, cudaHostAllocPortable) == cudaSuccess) {
             *(volatile int32_t*) hp = -1;
@@ -513,7 +514,7 @@ volatile int32_t* PeerExperts::set_overlap_gate(std::atomic<int32_t>* landed, st
             h_gate_ = (volatile int32_t*) hp;
         } else {   // host functions then
             (void) cudaGetLastError();
-            if (vals) cudaFree(vals);
+            if (vals) strata::core::park::deallocate(vals);
         }
     }
     return h_gate_;
