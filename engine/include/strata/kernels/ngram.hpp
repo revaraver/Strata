@@ -226,6 +226,10 @@ public:
     /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
     /// conversation cache no room (#4518).
     bool unlock();
+    /// [local_ext] Silently pre-read the mapped PLE table in a low-priority background thread after READY
+    /// (PrefetchVirtualMemory in 64 MiB chunks -> full RAM speed without blocking startup; optional VirtualLock).
+    void start_background_warm(bool lock_pages);
+    void stop_background_warm();
     uint64_t rows() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.

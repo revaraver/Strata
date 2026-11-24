@@ -22,6 +22,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -289,8 +290,10 @@ struct PleTable::Impl {
     strata::ngram::PleReader reader;
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
-    bool locked = false;
-    bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+    std::atomic<bool> locked{false};
+    std::atomic<bool> faulted{false};   // true once every page is prefetched/touched in RAM (skip per-row prefetch syscalls!)
+    std::atomic<bool> warm_stop{false};
+    std::thread warm_thread;
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -476,10 +479,20 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
             std::fprintf(stderr, "strata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
                          (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
+        // [local_ext] Prefetch in 64 MiB sequential chunks before VirtualLock so Windows NVMe reads run at GB/s instead of ~0.5 GB/s single-page faults
+        {
+            constexpr uint64_t kPrefetchChunk = 64ull << 20;
+            for (uint64_t off = 0; off < need; off += kPrefetchChunk) {
+                WIN32_MEMORY_RANGE_ENTRY rng{};
+                rng.VirtualAddress = (PVOID) (impl_->data + off);
+                rng.NumberOfBytes = (SIZE_T) std::min(kPrefetchChunk, need - off);
+                (void) PrefetchVirtualMemory(GetCurrentProcess(), 1, &rng, 0);
+            }
+        }
         const strata::platform::LockResult lr =
             strata::platform::lock_resident((void*) impl_->data, need);
         if (lr.ok && lr.locked_bytes >= need) {
-            impl_->locked = true;
+            impl_->locked.store(true, std::memory_order_release);
         } else {
             // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
             if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
@@ -567,7 +580,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->faulted.load(std::memory_order_relaxed)) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -581,12 +594,64 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 #endif
 }
 
+void PleTable::stop_background_warm() {
+    impl_->warm_stop.store(true, std::memory_order_release);
+    if (impl_->warm_thread.joinable()) impl_->warm_thread.join();
+}
+
+void PleTable::start_background_warm(bool lock_pages) {
+    stop_background_warm();
+    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr || impl_->faulted.load(std::memory_order_acquire)) return;
+    const uint8_t* base = impl_->data;
+    const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
+    if (need == 0) return;
+    impl_->warm_stop.store(false, std::memory_order_release);
+    impl_->warm_thread = std::thread([this, base, need, lock_pages]() {
+        const auto t0 = std::chrono::steady_clock::now();
+#if defined(_WIN32)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        constexpr uint64_t kChunk = 64ull << 20;
+        uint8_t sink = 0;
+        uint64_t done = 0;
+        for (uint64_t off = 0; off < need; off += kChunk) {
+            if (impl_->warm_stop.load(std::memory_order_acquire)) return;
+            const uint64_t len = std::min(kChunk, need - off);
+            WIN32_MEMORY_RANGE_ENTRY rng{};
+            rng.VirtualAddress = (PVOID) (base + off);
+            rng.NumberOfBytes = (SIZE_T) len;
+            (void) PrefetchVirtualMemory(GetCurrentProcess(), 1, &rng, 0);
+            for (uint64_t p = 0; p < len; p += 4096) sink ^= base[off + p];
+            done = off + len;
+        }
+        (void) sink;
+        if (impl_->warm_stop.load(std::memory_order_acquire)) return;
+        bool did_lock = false;
+        if (lock_pages) {
+            const auto lr = strata::platform::lock_resident((void*) base, need);
+            if (lr.ok && lr.locked_bytes >= need) {
+                impl_->locked.store(true, std::memory_order_release);
+                did_lock = true;
+            } else if (lr.locked_bytes > 0) {
+                strata::platform::unlock_resident((void*) base, lr.locked_bytes);
+            }
+        }
+        impl_->faulted.store(true, std::memory_order_release);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "strata: PLE background warm finished (%.1f GiB in %.1f s, %.1f GB/s, locked=%d)\n",
+                     (double) done / (1ull << 30), sec, sec > 0.01 ? ((double) done / 1e9) / sec : 0.0, did_lock ? 1 : 0);
+#else
+        (void) base; (void) need; (void) lock_pages; (void) t0;
+#endif
+    });
+}
+
 void PleTable::close() {
+    stop_background_warm();
     wait_prefetches();
     impl_->reader.close();
     impl_->pending = false;
-    impl_->locked = false;   // the unmap below releases the lock
-    impl_->faulted = false;
+    impl_->locked.store(false, std::memory_order_release);   // the unmap below releases the lock
+    impl_->faulted.store(false, std::memory_order_release);
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -647,7 +712,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->faulted.load(std::memory_order_relaxed)) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -905,7 +970,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->faulted.load(std::memory_order_relaxed)) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {

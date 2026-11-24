@@ -6236,13 +6236,32 @@ int main(int argc, char** argv) {
     };
     strata::kernels::PleTable ple_table;
     bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
+    bool ple_bg_warm = false;          // [local_ext] open mmap immediately (~35s READY) and warm/lock PLE silently in background
+    bool ple_bg_lock = false;          // [local_ext] STRATA_PLE_BG_LOCK=1 also VirtualLocks after prefetch (0 = prefetch-only, saves ~27 GB Commit!)
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
+        const bool bg_warm_allowed = [&] {
+#if defined(_WIN32)
+            const char* v = std::getenv("STRATA_PLE_BG_WARM");
+            return o.serve && !(v && std::string(v) == "0");
+#else
+            return false;
+#endif
+        }();
+        {
+            const char* lv = std::getenv("STRATA_PLE_BG_LOCK");
+            ple_bg_lock = lv && std::string(lv) == "1";
+        }
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
-        pio.lock = o.ple_io == "ram";
+        if (o.ple_io == "ram" && bg_warm_allowed) {
+            pio.lock = false;
+            ple_bg_warm = true;
+        } else {
+            pio.lock = o.ple_io == "ram";
+        }
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
@@ -6297,17 +6316,24 @@ int main(int argc, char** argv) {
             if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = true;
+                pio.lock = !bg_warm_allowed;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
                 if (ple_table.open(o.ple_gguf, ram_err, pio)) {
                     ple_auto_ram = true;
-                    ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
-                                         "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
-                                         "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
-                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
-                                 (double) *available / (1ull << 30));
+                    if (bg_warm_allowed) {
+                        ple_bg_warm = true;
+                        std::fprintf(stderr, "strata generate: PLE mmap-first + background warm enabled (%.1f GiB table; "
+                                             "READY first without blocking, silent prefetch after READY, lock=%d)\n",
+                                     (double) need / (1ull << 30), ple_bg_lock ? 1 : 0);
+                    } else {
+                        ple_lock_by_policy = ple_table.locked();
+                        std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
+                                             "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
+                                             "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
+                                     (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                     (double) *available / (1ull << 30));
+                    }
                 } else {
                     // Back to what was asked for; a table that cannot be mapped must not stop the engine.
                     std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
@@ -16289,6 +16315,7 @@ int main(int argc, char** argv) {
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
+        if (ple_bg_warm) ple_table.start_background_warm(ple_bg_lock);   // [local_ext] warm PLE silently after READY
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -18364,6 +18391,7 @@ int main(int argc, char** argv) {
                 else if (!stages.empty() || peer.valid() || piped) e = "device park supports a single CUDA GPU";
                 else if (parking) {
                     if (!strata::core::park::asleep()) {
+                        ple_table.stop_background_warm();
                         park_current(0);
                         if (vram_command("VRAM 2147483647", e, true)) strata::core::park::release(e);
                     }
