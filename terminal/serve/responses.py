@@ -729,8 +729,11 @@ class Assembler:
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                   content_index=0, text=text))
             if self.encrypted:
+                # [local_ext] preserve untranslated English reasoning inside encrypted_content
+                original = "".join(getattr(self, "reasoning_original", ())) or text
+                payload = {"text": original, **({"display_text": text} if original != text else {})}
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
-                    json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
         elif item["type"] == "function_call":
             out.append(self.event("response.function_call_arguments.done", item_id=item["id"], output_index=at,
                                   name=item["name"], arguments=item["arguments"]))
@@ -748,8 +751,10 @@ class Assembler:
                 return out
             if self.item is None or self.item["type"] != "reasoning":
                 out += self.close()
+                self.reasoning_original = []
                 out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
                                    "content": [{"type": "reasoning_text", "text": ""}]})
+            self.reasoning_original.append(ev.text if ev.original_text is None else ev.original_text)
             self.item["content"][0]["text"] += ev.text
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text))

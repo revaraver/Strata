@@ -1,0 +1,292 @@
+/* [local_ext] Modular Web UI extensions: VRAM mode card (synced with revar_monitor) & Model Profiles editor */
+(() => {
+  "use strict";
+
+  const LS = {
+    get(key, fallback) {
+      try {
+        const raw = localStorage.getItem("strata.ext." + key);
+        return raw == null ? fallback : JSON.parse(raw);
+      } catch {
+        return fallback;
+      }
+    },
+    set(key, val) {
+      try { localStorage.setItem("strata.ext." + key, JSON.stringify(val)); } catch {}
+    },
+  };
+
+  function authHeaders(json = false) {
+    const h = {};
+    if (json) h["Content-Type"] = "application/json";
+    try {
+      const k = sessionStorage.getItem("strata.key") || localStorage.getItem("strata.key") || "";
+      if (k) h["Authorization"] = "Bearer " + k;
+    } catch {}
+    return h;
+  }
+
+  function escHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function fmtNum(v, d = 0) {
+    return v == null || !Number.isFinite(Number(v)) ? "--" : Number(v).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+  }
+
+  function notify(kind, title, detail) {
+    if (typeof window.toast === "function") {
+      window.toast(kind, title, detail || "", 4500);
+    } else {
+      console.log(`[strata-ext] ${kind}: ${title} ${detail || ""}`);
+    }
+  }
+
+  // ------------------------------------------------------------------ 1. Model Profiles ("分身模型") Editor
+  function profileRowHtml(p) {
+    const name = escHtml(p?.name || "");
+    const thinking = p?.thinking || "inherit";
+    const effort = p?.reasoning_effort || "";
+    const budget = p?.reasoning_budget_tokens ?? "";
+    const opt = (val, cur, label) => `<option value="${val}"${cur === val ? " selected" : ""}>${label}</option>`;
+    return `<div class="ext-profile-row" data-prof-row>
+      <input class="st-input" data-pf="name" type="text" value="${name}" placeholder="例如 strata_4096">
+      <select class="st-input" data-pf="thinking">
+        ${opt("inherit", thinking, "继承")}
+        ${opt("off", thinking, "关闭思考")}
+        ${opt("on", thinking, "开启思考")}
+      </select>
+      <select class="st-input" data-pf="effort">
+        ${opt("", effort, "强度:默认")}
+        ${opt("none", effort, "none")}
+        ${opt("low", effort, "low")}
+        ${opt("medium", effort, "medium")}
+        ${opt("high", effort, "high")}
+      </select>
+      <input class="st-input" data-pf="budget" type="number" min="0" step="1" value="${escHtml(budget)}" placeholder="预算 tokens">
+      <button class="st-btn st-btn--secondary" type="button" data-pf-del>删除</button>
+    </div>`;
+  }
+
+  function renderProfilesField(k, id) {
+    const list = Array.isArray(k.value) ? k.value : [];
+    const rows = list.map(profileRowHtml).join("");
+    return `<div class="ext-profiles" id="${id}" data-ext-profiles>
+      <div class="ext-profile-row ext-profile-head">
+        <span>分身名称</span><span>思考开关</span><span>思考强度</span><span>思考预算</span><span></span>
+      </div>
+      <div data-pf-list>${rows}</div>
+      <div class="ext-profile-actions">
+        <button class="st-btn st-btn--secondary" type="button" data-pf-add>+ 新增分身模型</button>
+        <span class="muted small">保存后热生效，自动同步至共享配置文件</span>
+      </div>
+    </div>`;
+  }
+
+  function readProfilesField(_k, el) {
+    const rows = [...el.querySelectorAll("[data-prof-row]")];
+    const out = [];
+    for (const row of rows) {
+      const name = row.querySelector('[data-pf="name"]').value.trim();
+      if (!name) continue;
+      const item = { name, thinking: row.querySelector('[data-pf="thinking"]').value || "inherit" };
+      const effort = row.querySelector('[data-pf="effort"]').value;
+      if (effort) item.reasoning_effort = effort;
+      const bStr = row.querySelector('[data-pf="budget"]').value.trim();
+      if (bStr !== "") item.reasoning_budget_tokens = Number(bStr);
+      out.push(item);
+    }
+    return out.length ? out : null;
+  }
+
+  document.addEventListener("click", (e) => {
+    const addBtn = e.target.closest("[data-pf-add]");
+    if (addBtn) {
+      const box = addBtn.closest("[data-ext-profiles]");
+      box.querySelector("[data-pf-list]").insertAdjacentHTML("beforeend", profileRowHtml({}));
+      return;
+    }
+    const delBtn = e.target.closest("[data-pf-del]");
+    if (delBtn) {
+      delBtn.closest("[data-prof-row]").remove();
+    }
+  });
+
+  // ------------------------------------------------------------------ 2. VRAM Mode Floating Card (revar_monitor sync)
+  const VF = {
+    fast: LS.get("vram_fast_occupy", 47044),
+    mid: LS.get("vram_mid_occupy", 24140),
+    zero: LS.get("vram_zero_occupy", 16372),
+    total: null,
+    busy: false,
+    el: null,
+  };
+
+  function toReserve(occupy) {
+    return Math.max(0, (VF.total != null ? VF.total : 49152) - occupy);
+  }
+
+  function syncPresetsToServer() {
+    fetch("v1/vram_presets", {
+      method: "POST",
+      headers: authHeaders(true),
+      body: JSON.stringify({ fast: VF.fast, mid: VF.mid, zero: VF.zero, unit: "occupy" }),
+    }).catch(() => {});
+  }
+
+  function loadPresetsFromServer() {
+    fetch("v1/vram_presets", { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : {}))
+      .then((j) => {
+        if (j.unit !== "occupy") return;
+        if (typeof j.fast === "number") { VF.fast = j.fast; LS.set("vram_fast_occupy", VF.fast); }
+        if (typeof j.mid === "number") { VF.mid = j.mid; LS.set("vram_mid_occupy", VF.mid); }
+        if (typeof j.zero === "number") { VF.zero = j.zero; LS.set("vram_zero_occupy", VF.zero); }
+        refreshPresetInputs();
+      })
+      .catch(() => {});
+  }
+
+  function refreshPresetInputs() {
+    if (!VF.el) return;
+    VF.el.querySelector("#vf-fast-mib").value = VF.fast;
+    VF.el.querySelector("#vf-mid-mib").value = VF.mid;
+    VF.el.querySelector("#vf-zero-mib").value = VF.zero;
+  }
+
+  async function postVramAction(path, body) {
+    if (VF.busy || !VF.el) return;
+    VF.busy = true;
+    VF.el.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    try {
+      const r = await fetch(path, { method: "POST", headers: authHeaders(true), body: JSON.stringify(body || {}) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        notify("error", "操作失败", (j.error && j.error.message) || `HTTP ${r.status}`);
+      } else if (j.status === "busy") {
+        notify("warn", "模型正忙", "请等待当前生成完成后再切换显存档位。");
+      } else if (j.status === "ok") {
+        notify("success", "显存已调整", j.vram_free_mib != null ? `当前空闲 ${fmtNum(j.vram_free_mib / 1024, 1)} GB` : "");
+      } else if (path === "unload") {
+        notify("success", "模型已卸载", "已释放全部显存，下次请求自动重新加载。");
+      } else {
+        notify("info", "显存指令已提交", j.note || j.status || "");
+      }
+    } catch (err) {
+      notify("error", "无法连接服务", String(err));
+    } finally {
+      VF.busy = false;
+      VF.el.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  function ensureVramCard() {
+    if (VF.el) return VF.el;
+    const card = document.createElement("aside");
+    card.id = "vram-float";
+    card.className = "st-card vram-float";
+    card.hidden = true;
+    card.innerHTML = `
+      <div class="vf-head">
+        <span class="card-title">显存模式</span>
+        <span class="muted small" id="vf-mode">默认</span>
+      </div>
+      <div class="vf-btns">
+        <button class="st-btn st-btn--secondary" id="vf-fast" type="button">高 (满速)</button>
+        <button class="st-btn st-btn--secondary" id="vf-mid" type="button">中 (均衡)</button>
+        <button class="st-btn st-btn--secondary" id="vf-zero" type="button">低 (让出Comfy)</button>
+        <button class="st-btn st-btn--secondary" id="vf-unload" type="button">卸载 (全释放)</button>
+      </div>
+      <div class="vf-set">
+        <label for="vf-fast-mib">高占用 MiB</label><input class="st-input" id="vf-fast-mib" type="number" min="0" step="256">
+        <label for="vf-mid-mib">中占用 MiB</label><input class="st-input" id="vf-mid-mib" type="number" min="0" step="256">
+        <label for="vf-zero-mib">低占用 MiB</label><input class="st-input" id="vf-zero-mib" type="number" min="0" step="256">
+      </div>
+      <div class="vf-facts" id="vf-facts"></div>
+      <div class="vf-note" id="vf-note"></div>
+      <a class="vf-link" id="vf-rt-link" href="http://127.0.0.1:8097/" target="_blank" rel="noopener noreferrer" hidden>打开推理翻译监视面板 ↗</a>
+    `;
+    document.body.appendChild(card);
+    VF.el = card;
+    refreshPresetInputs();
+
+    const bindInput = (sel, key) => {
+      const inp = card.querySelector(sel);
+      inp.onchange = () => {
+        VF[key] = Math.max(0, parseInt(inp.value || "0", 10));
+        inp.value = VF[key];
+        LS.set(`vram_${key}_occupy`, VF[key]);
+        syncPresetsToServer();
+      };
+    };
+    bindInput("#vf-fast-mib", "fast");
+    bindInput("#vf-mid-mib", "mid");
+    bindInput("#vf-zero-mib", "zero");
+
+    card.querySelector("#vf-fast").onclick = () => postVramAction("v1/vram", { reserve_mib: toReserve(VF.fast) });
+    card.querySelector("#vf-mid").onclick = () => postVramAction("v1/vram", { reserve_mib: toReserve(VF.mid) });
+    card.querySelector("#vf-zero").onclick = () => postVramAction("v1/vram", { reserve_mib: toReserve(VF.zero) });
+    card.querySelector("#vf-unload").onclick = () => postVramAction("unload", {});
+    loadPresetsFromServer();
+    return card;
+  }
+
+  function renderVramCard(m, tab) {
+    const card = ensureVramCard();
+    const show = tab === "monitor" || tab === "about";
+    card.hidden = !show;
+    if (!show || !m) return;
+    const live = m.live || {};
+    const eng = m.engine || {};
+    const v = eng.vram || {};
+    const hw = m.hardware || {};
+    if (hw.gpu_mem_total != null) VF.total = Math.round(hw.gpu_mem_total / (1024 * 1024));
+
+    const unloaded = live.state === "unloaded";
+    const r = v.reserve_mib;
+    let mode = "默认", on = "";
+    if (unloaded) { mode = "已卸载"; on = "vf-unload"; }
+    else if (r != null && r === toReserve(VF.fast)) { mode = "高"; on = "vf-fast"; }
+    else if (r != null && r === toReserve(VF.mid)) { mode = "中"; on = "vf-mid"; }
+    else if (r != null && r === toReserve(VF.zero)) { mode = "低"; on = "vf-zero"; }
+    else if (r != null) { mode = `预留 ${fmtNum(r)} MiB`; }
+
+    card.querySelector("#vf-mode").textContent = mode;
+    for (const id of ["vf-fast", "vf-mid", "vf-zero", "vf-unload"]) {
+      card.querySelector("#" + id).dataset.on = on === id ? "1" : "0";
+    }
+
+    const gb = (mib) => (mib != null ? `${fmtNum(mib / 1024, 1)} GB` : null);
+    const freeMib = hw.gpu_mem_total != null && hw.gpu_mem_used != null
+      ? (hw.gpu_mem_total - hw.gpu_mem_used) / (1024 * 1024)
+      : (v.vram_free_mib ?? eng.vram_free_mib);
+    const rows = [
+      ["空闲显存", gb(freeMib)],
+      ["专家缓存", v.expert_cache_mib != null ? `${gb(v.expert_cache_mib)} / ${gb(v.expert_cache_full_mib)}` : null],
+      ["当前预留", r != null ? `${fmtNum(r)} MiB` : null],
+      ["整卡占用", hw.gpu_mem_used != null ? gb(hw.gpu_mem_used / (1024 * 1024)) : null],
+      ["Strata 占用", hw.gpu_strata_used != null ? gb(hw.gpu_strata_used) : null],
+      ["推理翻译", m.reasoning_translation ? (m.reasoning_translation.enabled ? `开启 (${m.reasoning_translation.backend})` : "关闭") : null],
+    ].filter(([, val]) => val != null);
+
+    card.querySelector("#vf-facts").innerHTML = rows
+      .map(([k, val]) => `<div class="vf-fact"><span class="muted">${escHtml(k)}</span><span>${escHtml(val)}</span></div>`)
+      .join("");
+    const elastic = Boolean(v.elastic || eng.vram_elastic);
+    card.querySelector("#vf-note").textContent = elastic
+      ? "与 revar_monitor 高/中/低 按钮双向同步；低档让出显存给 ComfyUI，卸载释放整卡。"
+      : "未启用 vram_elastic，仅卸载可用。";
+    const rtLink = card.querySelector("#vf-rt-link");
+    rtLink.hidden = !m.reasoning_translation;
+  }
+
+  window.addEventListener("strata:metrics", (ev) => {
+    const d = ev.detail || {};
+    renderVramCard(d.metrics, d.tab);
+  });
+
+  window.StrataLocalExt = {
+    renderProfilesField,
+    readProfilesField,
+  };
+})();

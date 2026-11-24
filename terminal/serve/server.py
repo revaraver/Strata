@@ -70,6 +70,11 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
+from serve.local_ext import profiles as _local_profiles  # [local_ext]
+from serve.local_ext import vram_panel as _local_vram  # [local_ext]
+from serve.local_ext import video as _local_video  # [local_ext]
+from serve.local_ext.translation import TranslationManager, background_events  # [local_ext]
+from serve.local_ext.translation_monitor import TranslationMonitorServer  # [local_ext]
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
     ANSWER_RESERVE_MIN,
     ANSWER_ROOM_MIN_CAP,
@@ -4035,6 +4040,11 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+        self.profiles = _local_profiles.ProfileRegistry()  # [local_ext] 分身模型
+        self.reasoning_translation: TranslationManager | None = None  # [local_ext]
+        self.video_cfg: dict | None = None  # [local_ext]
+        self.last_video_stats: list[dict] = []  # [local_ext]
+        self.vram_presets = _local_vram.VramPresetsStore(ROOT.parent / "data" / "vram_presets.json")  # [local_ext]
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
@@ -4378,14 +4388,18 @@ class Service:
                 names.append(x)
         self.aliases = names
 
+    def set_model_profiles(self, profiles) -> None:
+        """[local_ext] Validate and activate model profiles ("分身模型")."""
+        self.profiles.set(profiles, base_model=self.model, aliases=self.aliases)
+
     def model_names(self) -> list[str]:
-        return [self.model, *self.aliases]
+        return [self.model, *self.aliases, *self.profiles.names]
 
     def model_for(self, req) -> str:
-        """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
+        """The name to answer with: the request's own when it is the model's name, an alias or a profile (#297), else the model's.
         Other names are still served, as before."""
         asked = req.get("model") if isinstance(req, dict) else None
-        return asked if isinstance(asked, str) and asked in self.aliases else self.model
+        return asked if isinstance(asked, str) and (asked in self.aliases or asked in self.profiles) else self.model
 
     _STRATA_MODEL_PREFIXES = (
         "inkling-2-mini", "hy4-flash", "qwen3.8-flash-next", "qwen3.6-", "qwen3.5-",
@@ -4440,6 +4454,9 @@ class Service:
         for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
             if value is None:                            # a null does not hide the other names
                 value = req.get(alias)
+        prof_budget = self.profiles.budget_override(req)  # [local_ext] profile budget wins over client
+        if prof_budget is not None:
+            value = prof_budget
         if value is None:
             value = self.reasoning_budget_tokens
         if isinstance(value, float) and value.is_integer():
@@ -4895,6 +4912,7 @@ class Service:
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
+        req = self.profiles.apply_request_policy(req, api)  # [local_ext] profile policy overrides client & shared
         s = self.shared
         effort = self.effort_default()
         if not s and not effort:
@@ -4920,7 +4938,8 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(),
+                                                    "gpu_strata_used": _local_vram.strata_used_mib(self)},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -5058,13 +5077,15 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {})}
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
+        _local_vram.enrich_metrics(self, engine)           # [local_ext] expose reserve_mib & pid for revar_monitor
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
-                tel["static"], "history": tel["history"], "time": now}
+                tel["static"], "history": tel["history"], "time": now,
+                **({"reasoning_translation": self.reasoning_translation.status()} if self.reasoning_translation else {})}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -5284,6 +5305,11 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
+        # [local_ext] restore untranslated reasoning originals & expand pure-Python (Form A) video parts
+        if self.reasoning_translation is not None:
+            messages = self.reasoning_translation.restore_messages(messages)
+        messages, self.last_video_stats = _local_video.expand_video_parts(
+            messages, self.video_cfg, log=lambda line: print(line, flush=True))
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
@@ -5543,6 +5569,42 @@ class Service:
             print(f"[strata] {s['phase']}: {s['generated']} of {limit} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
+
+    def outgoing(self, source, cancel):
+        """[local_ext] Optional outgoing-only CPU reasoning translation without slowing native generation."""
+        rt = self.reasoning_translation
+        if rt is None:
+            yield from source
+            return
+        with rt.lock:
+            enabled = bool(rt.cfg.get("enabled"))
+        if not enabled:
+            yield from source
+            return
+        # Move native generator into a background thread; transfer embeddings thread-local state safely.
+        emb_path = getattr(self.embeddings, "path", None)
+        emb_keys = getattr(self.embeddings, "keys", None)
+        emb_hy4 = getattr(self.embeddings, "hy4", None)
+        emb_ink = getattr(self.embeddings, "inkling", None)
+
+        def _enter():
+            self.embeddings.path = emb_path
+            self.embeddings.keys = emb_keys
+            self.embeddings.hy4 = emb_hy4
+            self.embeddings.inkling = emb_ink
+
+        def _leave():
+            self.embeddings.path = None
+            self.embeddings.keys = None
+            self.embeddings.hy4 = None
+            self.embeddings.inkling = None
+
+        self.embeddings.path = None
+        self.embeddings.keys = None
+        self.embeddings.hy4 = None
+        self.embeddings.inkling = None
+        native = background_events(source, cancel, enter=_enter, leave=_leave)
+        yield from rt.wrap(native, cancel)
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
@@ -6420,7 +6482,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    for kind, x in svc.outgoing(run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True), cancel):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
@@ -6551,8 +6613,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+    for kind, x in svc.outgoing(svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
+                           deferred=deferred), cancel):
         if kind == "ping":
             yield None
             continue
@@ -7212,6 +7274,10 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._config_get()
                 return
+            if path == "/v1/vram_presets":                   # [local_ext] shared VRAM presets for revar_monitor & Web UI
+                if self._authorized():
+                    self._json(200, svc.vram_presets.read())
+                return
             if path == "/mcp":
                 # the MCP servers, their state and tools (the web app's switch and Monitor card)
                 if self._authorized():
@@ -7275,7 +7341,8 @@ def make_handler(svc: Service):
                         loaded = True
                     if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                         model["aliases"] = list(svc.aliases)
-                    data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
+                    data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases),
+                            *svc.profiles.model_entries(model, svc.model)]  # [local_ext] 分身模型
                     data = data if loaded else []
                     if svc.images is not None:            # the image model: POST /v1/images/generations
                         data.append({"id": svc.images.model, "object": "model", "status": {"value": "loaded"},
@@ -7420,6 +7487,11 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path == "/v1/vram_presets":               # [local_ext] Web UI saves VRAM presets for revar_monitor
+                    if not self._own_page("VRAM presets can be changed"):
+                        return
+                    self._json(200, svc.vram_presets.write(req))
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
@@ -7678,9 +7750,15 @@ def make_handler(svc: Service):
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be written: {e}"}})
                 return
             if changed:
+                # [local_ext] hot-apply aliases & model_profiles without restarting the engine
+                if "aliases" in changed:
+                    svc.set_aliases(new.get("aliases"))
+                if "model_profiles" in changed:
+                    svc.set_model_profiles(new.get("model_profiles"))
                 print(f"[strata] the Settings view changed {', '.join(changed)} in {Path(svc.config_path).name} "
-                      f"(the earlier file: {bak.name}); used from the next start", flush=True)
-            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed})
+                      f"(the earlier file: {bak.name}); model_profiles hot-applied", flush=True)
+            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed,
+                             "hot": [k for k in changed if k in ("aliases", "model_profiles")]})
         def _foreign_origin(self) -> bool:
             """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
             or an origin the config trusts (trusted_origins: the web app behind a reverse proxy or tunnel); no Origin
@@ -7945,7 +8023,7 @@ def make_handler(svc: Service):
             def events():
                 yield from asm.start()
                 done = None
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                for kind, x in svc.outgoing(svc.run(ids, thinking, tools, max_new, req, cancel, force), cancel):
                     if kind == "ping":
                         yield None
                     elif kind == "event":
@@ -8034,6 +8112,7 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            req = svc.profiles.apply_request_policy(req, "responses")  # [local_ext]
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
@@ -8678,6 +8757,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
                          "in the config; default: never)")
+    ap.add_argument("--translation-config", default=str(ROOT.parent / "configs" / "reasoning-translation.json"),
+                    help="[local_ext] optional CPU reasoning translation JSON (watched live)")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
                     help="load an unloaded model only when this much VRAM is free, else answer 503 (also "
                          "\"min_free_vram_mib\" in the config; default: always load)")
@@ -8724,6 +8805,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    if a.config:
+        cfg = _local_profiles.load_into_config(cfg, a.config)  # [local_ext] resolve model_profiles_file
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
@@ -9017,6 +9100,22 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config {e}")
     if svc.aliases:
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
+    # [local_ext] model_profiles, video config, CPU reasoning translation & embedded monitor
+    try:
+        svc.set_model_profiles(cfg.get("model_profiles"))
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
+    if svc.profiles:
+        print(f"[strata] model profiles (分身模型): {', '.join(svc.profiles.names)}", flush=True)
+    svc.video_cfg = cfg.get("video") if isinstance(cfg.get("video"), dict) else None
+    translation = TranslationManager(a.translation_config)
+    translation.start()
+    svc.reasoning_translation = translation
+    tm_cfg = cfg.get("translation_monitor") if isinstance(cfg.get("translation_monitor"), dict) else {}
+    translation_monitor = None
+    if tm_cfg.get("enabled", True):
+        translation_monitor = TranslationMonitorServer(svc, translation, port=int(tm_cfg.get("port", 8097)))
+        translation_monitor.start()
     if a.strict_model or cfg.get("strict_model") is True:
         svc.strict_model = True
     svc.api_key = preflight_api_key
@@ -9230,7 +9329,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        closers = [httpd.shutdown,
+                   translation_monitor.close if translation_monitor is not None else None,  # [local_ext]
+                   translation.close,  # [local_ext]
+                   getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):

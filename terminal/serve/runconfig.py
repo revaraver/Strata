@@ -15,6 +15,7 @@ from pathlib import Path
 
 from strata_control import user_args
 from strata_control import atomic as _atomic_mod
+from serve.local_ext import profiles as _local_profiles  # [local_ext]
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
 # of the "sampling" block, ("arg", flag) for an engine option kept in "args".
@@ -31,6 +32,8 @@ EDITABLE = [
     ("effort_position", ("enum", ["start", "end"]),
      "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
     ("aliases", "names", "Other model names the server lists and answers to (comma-separated)"),
+    ("model_profiles", "profiles",
+     "分身模型：共用当前已加载模型的其他名称，每个可单独设置思考开关、思考强度与预算；保存后热生效并同步至共享文件"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
     ("mtp", "bool", "Draft layer (MTP): off starts the engine without it (about 1 GB less graphics memory, slower words per second); "
                     "empty or on: as installed"),
@@ -106,6 +109,8 @@ def check(key: str, v, cfg: dict):
         if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() and len(x) <= 128 for x in v):
             raise ValueError(f"{key}: expected a list of model names, not {v!r}")
         return v or None
+    if k == "profiles":
+        return _local_profiles.clean_model_profiles(v, cfg.get("model_name"), cfg.get("aliases"))
     if k == "int>=0":
         return _number(key, v, whole=True)
     if k == "num>=0":
@@ -175,10 +180,11 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
 def save(path: str | Path, cfg: dict) -> Path:
     """The config written whole (a temporary file moved over the old one), the earlier one kept as <name>.bak."""
     path = Path(path)
+    to_write = _local_profiles.prepare_for_save(cfg, path)
     bak = path.with_name(path.name + ".bak")
     shutil.copyfile(path, bak)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    tmp.write_text(json.dumps(to_write, indent=1, ensure_ascii=False), encoding="utf-8")
     _atomic_mod.replace(tmp, path)
     return bak
 
@@ -187,4 +193,4 @@ def load(path: str | Path) -> dict:
     cfg = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(cfg, dict):
         raise ValueError(f"{Path(path).name} is not a JSON object")
-    return cfg
+    return _local_profiles.load_into_config(cfg, path)

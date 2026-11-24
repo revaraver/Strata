@@ -379,6 +379,7 @@ function render(m) {
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
+  window.dispatchEvent(new CustomEvent("strata:metrics", {detail: {metrics: m, tab}}));
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -852,6 +853,9 @@ async function loadConfig() {
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
     const id = `cfg-${i}`, v = k.value;
     let input;
+    if (k.kind === "profiles" && window.StrataLocalExt) {
+      return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}<code>${esc(k.key)}</code></label>${window.StrataLocalExt.renderProfilesField(k, id)}`;
+    }
     if (k.kind === "bool" || k.kind === "enum") {
       const opts = k.kind === "bool" ? [["true", "on"], ["false", "off"]] : k.choices.map((x) => [x, x]);
       const cur = v == null ? "" : String(v);
@@ -867,6 +871,7 @@ async function loadConfig() {
   $("cfg-card").hidden = false;
 }
 function configValue(k, el) {
+  if (k.kind === "profiles" && window.StrataLocalExt) return window.StrataLocalExt.readProfilesField(k, el);
   const s = el.value.trim();
   if (s === "") return null;
   if (k.kind === "bool") return s === "true";
@@ -885,8 +890,14 @@ $("cfg-save").addEventListener("click", async () => {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set})});
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
+    const hot = Array.isArray(b.hot) ? b.hot : [];
+    const restart = b.changed.filter((x) => !hot.includes(x));
     $("cfg-msg").textContent = b.changed.length
-      ? `Saved (${b.changed.join(", ")}); the earlier file is ${b.file}.bak. Start the model again to use it.` : "Nothing changed.";
+      ? (hot.length ? `已热生效 (${hot.join(", ")})` : "") +
+        (hot.length && restart.length ? "；" : "") +
+        (restart.length ? `已保存 (${restart.join(", ")})，重启模型后生效` : "") +
+        `（备份：${b.file}.bak）`
+      : "Nothing changed.";
     loadConfig();
   } catch (e) {
     $("cfg-msg").textContent = "";

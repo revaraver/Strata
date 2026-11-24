@@ -124,3 +124,13 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# [local_ext] local runtime binaries & mutable state
+/engine/*.exe
+/engine/*.dll
+/engine/BUILD.json
+/engine/engine-component.json
+/configs/*.bak
+/configs/*.sqlite*
+/configs/*.shared-settings.json
+/data/vram_presets.json
