@@ -37,7 +37,9 @@
 
   // marked page text: the English text is read once from the HTML and kept, so switching back restores it
   const ATTRS = [["data-i18n", null], ["data-i18n-title", "title"], ["data-i18n-label", "aria-label"],
-                 ["data-i18n-placeholder", "placeholder"]];
+                 ["data-i18n-placeholder", "placeholder"],
+                 ["data-l10n", null], ["data-l10n-title", "title"], ["data-l10n-label", "aria-label"],
+                 ["data-l10n-placeholder", "placeholder"]];
   function apply(scope) {
     const doc = scope || root.document;
     if (!doc || !doc.querySelectorAll) return;
@@ -66,6 +68,9 @@
         const r = await root.fetch(`web/locales/${code}.json`);
         const j = r.ok ? await r.json() : null;
         if (j && typeof j === "object" && !Array.isArray(j)) next = j;
+        if (next && code === "zh" && root.STRATA_ZH_LOCAL && typeof root.STRATA_ZH_LOCAL === "object") {  // [local_ext]
+          Object.assign(next, root.STRATA_ZH_LOCAL);
+        }
       } catch (e) { /* the English text stays */ }
       if (!next) code = "en";
     }
@@ -75,8 +80,9 @@
     return lang;
   }
 
-  const api = {LANGUAGES, tr, apply, setLanguage, get lang() { return lang; }, fill, pick};
+  const api = {LANGUAGES, tr, trLocal: tr, apply, setLanguage, get lang() { return lang; }, fill, pick};
   root.StrataI18n = api;
   root.tr = tr;
+  root.trLocal = tr;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

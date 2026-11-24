@@ -30,15 +30,18 @@
     return {layer: Math.min(layers - 1, Math.floor(y / (h / layers))), expert: Math.min(experts - 1, Math.floor(x / (w / experts)))};
   }
   function savedLine(h, timeStr) {
+    const _t = typeof root.trLocal === "function" ? root.trLocal : (k, e, v) => String(e).replace(/\{(\w+)\}/g, (m, x) => (v && x in v ? v[x] : m));
     const every = h.every_min;
-    if (h.saved_at == null) return every > 0 ? `It saves every ${every} minutes and when it stops.` : "";
+    if (h.saved_at == null) return every > 0 ? _t("exp.savedEvery", "It saves every {every} minutes and when it stops.", {every}) : "";
     const at = timeStr(h.saved_at * 1000);
-    return every > 0 ? `Saved by the engine at ${at}. It saves every ${every} minutes and when it stops.` : `Saved by the engine at ${at}.`;
+    return every > 0 ? _t("exp.savedAtEvery", "Saved by the engine at {at}. It saves every {every} minutes and when it stops.", {at, every})
+                     : _t("exp.savedAt", "Saved by the engine at {at}.", {at});
   }
   function tipFor(h, cell) {
     if (!cell) return "";
+    const _t = typeof root.trLocal === "function" ? root.trLocal : (k, e, v) => String(e).replace(/\{(\w+)\}/g, (m, x) => (v && x in v ? v[x] : m));
     const r = h.rank[cell.layer * h.experts + cell.expert];
-    return r >= 0 ? `Layer ${cell.layer}, expert ${cell.expert}: rank ${r + 1} of ${h.ranked}` : "";
+    return r >= 0 ? _t("exp.tip", "Layer {layer}, expert {expert}: rank {rank} of {total}", {layer: cell.layer, expert: cell.expert, rank: r + 1, total: h.ranked}) : "";
   }
 
   function draw() {

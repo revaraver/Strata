@@ -29,7 +29,7 @@
     <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="false" data-tab="monitor">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-activity"/></svg><span data-i18n="tab.monitor">Monitor</span></button>
     <button class="st-tab" role="tab" id="tab-btn-experts" aria-controls="view-experts" aria-selected="false" data-tab="experts" hidden>
-      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-experts"/></svg><span>Experts</span></button>
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-experts"/></svg><span data-l10n="tab.experts">Experts</span></button>
     <button class="st-tab" role="tab" id="tab-btn-about" aria-controls="view-about" aria-selected="false" data-tab="about">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-info"/></svg><span data-i18n="tab.about">About</span></button>
   </nav>
@@ -102,18 +102,18 @@
   <section class="view view--images" id="view-images" role="tabpanel" aria-labelledby="tab-btn-images" hidden>
     <div class="about">
       <form class="st-card img-form" id="img-form">
-        <span class="card-title" id="img-title">Make an image</span>
-        <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt"></textarea>
+        <span class="card-title" id="img-title" data-l10n="img.title">Make an image</span>
+        <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" data-l10n-placeholder="img.promptPh" aria-label="Prompt"></textarea>
         <div class="img-row">
-          <label class="st-field">Size
+          <label class="st-field"><span data-l10n="img.size">Size</span>
             <select class="st-input" id="img-size">
               <option>1024x1024</option><option>1536x1024</option><option>1024x1536</option>
               <option>768x768</option><option>512x512</option></select></label>
-          <label class="st-field">Seed
-            <input class="st-input" id="img-seed" type="number" min="0" placeholder="random"></label>
-          <button type="submit" class="st-btn st-btn--primary" id="img-go">Generate</button>
+          <label class="st-field"><span data-l10n="img.seed">Seed</span>
+            <input class="st-input" id="img-seed" type="number" min="0" placeholder="random" data-l10n-placeholder="img.random"></label>
+          <button type="submit" class="st-btn st-btn--primary" id="img-go" data-l10n="img.generate">Generate</button>
         </div>
-        <span class="composer-hint" id="img-hint">One image at a time; a chat request waits for it (and the other way round).</span>
+        <span class="composer-hint" id="img-hint" data-l10n="img.hint">One image at a time; a chat request waits for it (and the other way round).</span>
       </form>
       <div class="img-results" id="img-results"></div>
     </div>
@@ -124,17 +124,17 @@
     <div class="monitor">
       <div class="st-card state-card">
         <div class="state-card__head">
-          <span class="card-title">Model state</span>
+          <span class="card-title" data-l10n="mon.stateTitle">Model state</span>
           <span class="badges" id="state-badges">
-            <span class="st-badge" data-s="idle">Idle</span>
-            <span class="st-badge" data-s="unloaded">Unloaded</span>
-            <span class="st-badge st-badge--reading" data-s="reading">Reading</span>
-            <span class="st-badge st-badge--generating" data-s="generating">Generating</span>
-            <span class="st-badge st-badge--queued" data-s="queued">Queued</span>
-            <span class="st-badge st-badge--error" data-s="error">Error</span>
+            <span class="st-badge" data-s="idle" data-l10n="mon.stIdle">Idle</span>
+            <span class="st-badge" data-s="unloaded" data-l10n="mon.stUnloaded">Unloaded</span>
+            <span class="st-badge st-badge--reading" data-s="reading" data-l10n="mon.stReading">Reading</span>
+            <span class="st-badge st-badge--generating" data-s="generating" data-l10n="mon.stGenerating">Generating</span>
+            <span class="st-badge st-badge--queued" data-s="queued" data-l10n="mon.stQueued">Queued</span>
+            <span class="st-badge st-badge--error" data-s="error" data-l10n="mon.stError">Error</span>
           </span>
         </div>
-        <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
+        <div class="state-card__row"><span id="state-label" data-l10n="mon.waiting">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
       </div>
 
@@ -144,7 +144,7 @@
 
       <div class="monitor-row">
         <div class="st-card ctx-card">
-          <span class="card-title">Context fill</span>
+          <span class="card-title" data-l10n="mon.ctxTitle">Context fill</span>
           <div class="ctx-gauge">
             <svg class="st-gauge" viewBox="0 0 120 120" aria-hidden="true">
               <circle class="st-gauge__track" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
@@ -160,27 +160,27 @@
           </div>
           <!-- #4636: what fills the context window, in words as well as colour; the row of what the server does now is bold -->
           <ul class="ctx-legend">
-            <li id="ctx-row-cached" title="Prompt tokens the engine already had in its cache, so they were not read again."><span class="ctx-key ctx-key--cached"></span><span>Cached</span><span class="muted" id="ctx-leg-cached">&ndash;</span></li>
-            <li id="ctx-row-read" title="Prompt tokens being read now."><span class="ctx-key ctx-key--read"></span><span>Reading</span><span class="muted" id="ctx-leg-read">&ndash;</span></li>
-            <li id="ctx-row-answer" title="Tokens of the answer written so far."><span class="ctx-key ctx-key--answer"></span><span>Answer</span><span class="muted" id="ctx-leg-answer">&ndash;</span></li>
-            <li id="ctx-row-free" title="Room left in this model&rsquo;s context window."><span class="ctx-key ctx-key--free"></span><span>Free</span><span class="muted" id="ctx-leg-free">&ndash;</span></li>
+            <li id="ctx-row-cached" title="Prompt tokens the engine already had in its cache, so they were not read again."><span class="ctx-key ctx-key--cached"></span><span data-l10n="mon.ctxCached">Cached</span><span class="muted" id="ctx-leg-cached">&ndash;</span></li>
+            <li id="ctx-row-read" title="Prompt tokens being read now."><span class="ctx-key ctx-key--read"></span><span data-l10n="mon.ctxReading">Reading</span><span class="muted" id="ctx-leg-read">&ndash;</span></li>
+            <li id="ctx-row-answer" title="Tokens of the answer written so far."><span class="ctx-key ctx-key--answer"></span><span data-l10n="mon.ctxAnswer">Answer</span><span class="muted" id="ctx-leg-answer">&ndash;</span></li>
+            <li id="ctx-row-free" title="Room left in this model&rsquo;s context window."><span class="ctx-key ctx-key--free"></span><span data-l10n="mon.ctxFree">Free</span><span class="muted" id="ctx-leg-free">&ndash;</span></li>
           </ul>
-          <p class="small muted ctx-note" id="ctx-note" hidden>Waiting in the queue</p>
-          <div class="bar-row"><span>Experts in VRAM</span><span class="muted" id="slots-text">&ndash;</span></div>
+          <p class="small muted ctx-note" id="ctx-note" hidden data-l10n="mon.ctxQueued">Waiting in the queue</p>
+          <div class="bar-row"><span data-l10n="mon.expertsVram">Experts in VRAM</span><span class="muted" id="slots-text">&ndash;</span></div>
           <div class="st-progress"><div class="st-progress__bar" id="slots-bar" style="width:0%"></div></div>
-          <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
+          <div class="bar-row"><span data-l10n="mon.sysRam">System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
           <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
-          <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
+          <div class="bar-row"><span data-l10n="mon.gpuTemp">GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
           <div class="st-progress" data-tone="warn"><div class="st-progress__bar" id="temp-bar" style="width:0%"></div></div>
         </div>
         <div class="st-card req-card">
-          <div class="req-head"><span class="card-title">Recent requests</span>
+          <div class="req-head"><span class="card-title" data-l10n="mon.reqTitle">Recent requests</span>
             <button class="st-btn st-btn--secondary" id="req-all" hidden>Show all</button></div>
           <div class="table-wrap" id="req-wrap">
             <table class="st-table">
-              <thead><tr><th>Time</th><th>Model</th><th>Thinking</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num" title="Total output tokens and thinking tokens (0 shown explicitly)">Output</th>
-                <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num">Decode t/s</th><th class="num" id="req-hit" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
-              <tbody id="req-body"><tr><td colspan="11" class="muted">No requests yet</td></tr></tbody>
+              <thead><tr><th data-l10n="mon.colTime">Time</th><th data-l10n="mon.colModel">Model</th><th data-l10n="mon.colThinking">Thinking</th><th data-l10n="mon.colStatus">Status</th><th class="num" data-l10n="mon.colPrompt">Prompt</th><th class="num" data-l10n="mon.colReused">Reused</th><th class="num" data-l10n="mon.colOutput" title="Total output tokens and thinking tokens (0 shown explicitly)">Output</th>
+                <th class="num" data-l10n="mon.colPrefill" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num" data-l10n="mon.colDecode">Decode t/s</th><th class="num" id="req-hit" data-l10n="mon.colHit" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num" data-l10n="mon.colDuration">Duration</th></tr></thead>
+              <tbody id="req-body"><tr><td colspan="11" class="muted" data-l10n="monitor.noRequests">No requests yet</td></tr></tbody>
             </table>
           </div>
           <p class="muted req-totals" id="req-totals"></p>
@@ -188,11 +188,11 @@
       </div>
 
       <div class="st-card cc-card" id="cc-card">
-        <div class="req-head"><span class="card-title">Conversation cache</span><span class="muted small" id="cc-sum"></span></div>
+        <div class="req-head"><span class="card-title" data-l10n="mon.ccTitle">Conversation cache</span><span class="muted small" id="cc-sum"></span></div>
         <div class="cc-bars" id="cc-bars" hidden>
-          <div><div class="bar-row"><span>Parked conversations</span><span class="muted" id="cc-slots-text">&ndash;</span></div>
+          <div><div class="bar-row"><span data-l10n="mon.ccParked">Parked conversations</span><span class="muted" id="cc-slots-text">&ndash;</span></div>
             <div class="st-progress"><div class="st-progress__bar" id="cc-slots-bar" style="width:0%"></div></div></div>
-          <div><div class="bar-row"><span>Their memory (RAM)</span><span class="muted" id="cc-mem-text">&ndash;</span></div>
+          <div><div class="bar-row"><span data-l10n="mon.ccMem">Their memory (RAM)</span><span class="muted" id="cc-mem-text">&ndash;</span></div>
             <div class="st-progress"><div class="st-progress__bar" id="cc-mem-bar" style="width:0%"></div></div></div>
         </div>
         <dl class="facts" id="cc-facts"></dl>
@@ -200,9 +200,9 @@
       </div>
 
       <div class="st-card mcp-card" id="mcp-card" hidden>
-        <div class="req-head"><span class="card-title">MCP servers</span><span class="muted small" id="mcp-sum"></span></div>
+        <div class="req-head"><span class="card-title" data-l10n="mon.mcpTitle">MCP servers</span><span class="muted small" id="mcp-sum"></span></div>
         <div class="mcp-list" id="mcp-list"></div>
-        <p class="muted small mcp-note">Their tools run on this PC with your rights, when the model decides to call them
+        <p class="muted small mcp-note" data-l10n="mon.mcpNote">Their tools run on this PC with your rights, when the model decides to call them
           (in this page's chat only; switch it off in Sampling).</p>
       </div>
     </div>
@@ -212,11 +212,11 @@
   <section class="view view--experts" id="view-experts" role="tabpanel" aria-labelledby="tab-btn-experts" hidden>
     <div class="experts">
       <div class="st-card experts-card">
-        <span class="card-title">Experts</span>
+        <span class="card-title" data-l10n="exp.title">Experts</span>
         <p class="muted small" id="experts-saved"></p>
         <p class="small" id="experts-error"></p>
         <div class="experts-grid-wrap"><canvas id="experts-grid" hidden></canvas></div>
-        <p class="muted small">Darker means the model used that expert more.</p>
+        <p class="muted small" data-l10n="exp.legend">Darker means the model used that expert more.</p>
         <p class="small experts-tip" id="experts-tip" aria-live="polite"></p>
       </div>
     </div>
@@ -226,40 +226,40 @@
   <section class="view view--about" id="view-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
     <div class="about">
       <div class="st-card">
-        <span class="card-title">Model and engine</span>
+        <span class="card-title" data-l10n="about.modelEngine">Model and engine</span>
         <dl class="facts" id="facts-engine"></dl>
       </div>
       <div class="st-card">
-        <span class="card-title">This PC</span>
+        <span class="card-title" data-l10n="about.thisPc">This PC</span>
         <dl class="facts" id="facts-hw"></dl>
       </div>
       <div class="st-card">
-        <span class="card-title">Connect your tools</span>
-        <p class="muted">Any OpenAI- or Anthropic-compatible client works with these addresses.</p>
+        <span class="card-title" data-l10n="about.connect">Connect your tools</span>
+        <p class="muted" data-l10n="about.connectNote">Any OpenAI- or Anthropic-compatible client works with these addresses.</p>
         <dl class="facts" id="facts-api"></dl>
       </div>
       <div class="st-card">
-        <span class="card-title">Settings</span>
+        <span class="card-title" data-l10n="about.settings">Settings</span>
         <div class="st-field">
-          <label class="st-label" for="api-key">API key <output>only if the server was started with one</output></label>
-          <input class="st-input" id="api-key" type="password" autocomplete="off" placeholder="Not needed">
+          <label class="st-label" for="api-key"><span data-l10n="about.apiKey">API key</span> <output data-l10n="about.apiKeyNote">only if the server was started with one</output></label>
+          <input class="st-input" id="api-key" type="password" autocomplete="off" placeholder="Not needed" data-l10n-placeholder="about.apiKeyPh">
         </div>
         <div class="st-field">
           <label class="st-label" for="lang"><span data-i18n="settings.language">Language</span></label>
           <select class="st-input" id="lang"></select>
           <span class="muted small" data-i18n="settings.languageNote">Chat, its settings and the buttons above are translated. The Monitor, Images and About views are still in English.</span>
         </div>
-        <div class="toggle-row"><span>Dark theme</span>
-          <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme"></button></div>
-        <p class="muted small">Chats, settings and the key are kept in this browser only.
-          <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Strata on GitHub</a></p>
+        <div class="toggle-row"><span data-l10n="about.darkTheme">Dark theme</span>
+          <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme" data-l10n-label="about.darkTheme"></button></div>
+        <p class="muted small"><span data-l10n="about.browserOnly">Chats, settings and the key are kept in this browser only.</span>
+          <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer" data-i18n="header.github">Strata on GitHub</a></p>
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
-        <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>
-        <p class="muted small">Kept in the model's run config for every client. An empty field is the default. They
+        <div class="req-head"><span class="card-title" data-l10n="about.modelSettings">Model settings</span><span class="muted small" id="cfg-file"></span></div>
+        <p class="muted small" data-l10n="about.modelSettingsNote">Kept in the model's run config for every client. An empty field is the default. They
           take effect the next time the model starts (close Strata's window and start it again).</p>
         <form class="cfg-form" id="cfg-form"></form>
-        <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button">Save</button>
+        <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button" data-l10n="about.save">Save</button>
           <span class="muted small" id="cfg-msg" role="status"></span></div>
       </div>
     </div>
@@ -280,8 +280,8 @@
       </div>
     </div>
     <div class="st-field">
-      <label class="st-label" for="s-think-budget"><span data-i18n="drawer.thinkBudget">Thinking budget</span> <output data-i18n="drawer.thinkBudgetNote">empty = config default, 0 = no cap</output></label>
-      <input class="st-input" id="s-think-budget" type="number" min="0" step="1" placeholder="Default" data-i18n-placeholder="drawer.thinkBudgetPh">
+      <label class="st-label" for="s-think-budget"><span data-l10n="drawer.thinkBudget">Thinking budget</span> <output data-l10n="drawer.thinkBudgetNote">empty = config default, 0 = no cap</output></label>
+      <input class="st-input" id="s-think-budget" type="number" min="0" step="1" placeholder="Default" data-l10n-placeholder="drawer.thinkBudgetPh">
     </div>
     <div class="st-field">
       <label class="st-label" for="s-temp"><span data-i18n="drawer.temperature">Temperature</span> <output id="o-temp"></output></label>
@@ -312,9 +312,9 @@
     <div class="toggle-row" id="mcp-row" hidden><span><span data-i18n="drawer.mcp">Use tools from MCP servers</span><br><span class="muted small"
       id="mcp-row-sub">the model may call them while it answers</span></span>
       <button class="st-toggle" id="s-mcp" role="switch" aria-checked="true" aria-label="Use tools from MCP servers" data-i18n-label="drawer.mcp"></button></div>
-    <div class="toggle-row" id="esp-row" hidden><span>Experimental speed projection<br><span class="muted small">the
+    <div class="toggle-row" id="esp-row" hidden><span><span data-l10n="drawer.esp">Experimental speed projection</span><br><span class="muted small" data-l10n="drawer.espNote">the
       engine's control vector; off = the stock model. Switching reads the chat again once</span></span>
-      <button class="st-toggle" id="s-esp" role="switch" aria-checked="true" aria-label="Experimental speed projection"></button></div>
+      <button class="st-toggle" id="s-esp" role="switch" aria-checked="true" aria-label="Experimental speed projection" data-l10n-label="drawer.esp"></button></div>
     <div class="toggle-row"><span><span data-i18n="drawer.share">Use for other apps too</span><br><span class="muted small" data-i18n="drawer.shareNote">omp and other API clients get
       these settings for anything they do not set themselves</span></span>
       <button class="st-toggle" id="s-share" role="switch" aria-checked="false" aria-label="Use for other apps too" data-i18n-label="drawer.share"></button></div>
@@ -345,6 +345,7 @@
 </aside>
 <div class="scrim" id="scrim" hidden></div>
 <div class="st-toasts" id="toasts" aria-live="polite"></div>
+<script src="web/ext-zh.js"></script>
 <script src="web/i18n.js"></script>
 <script src="web/preview.js"></script>
 <script src="web/math.js"></script>

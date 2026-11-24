@@ -11,6 +11,7 @@ const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000
 // a context size: 32768 -> "32K" (powers of two), else like kfmt
 const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));   // memory: binary GB, as Windows shows it
+const tl = (k, e, v) => (window.trLocal ? window.trLocal(k, e, v) : tr(k, e, v)); // [local_ext] extended Chinese l10n
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem("strata." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -132,21 +133,21 @@ async function loadHealth() {
 
 // ------------------------------------------------------------------ Monitor
 const METRICS = [
-  {key: "model", label: "Model", icon: "info", unit: ""},
-  {key: "speed", label: "Speed", icon: "gauge", unit: "t/s", series: "tok_s"},
+  {key: "model", label: "Model", lkey: "mon.card.model", icon: "info", unit: ""},
+  {key: "speed", label: "Speed", lkey: "mon.card.speed", icon: "gauge", unit: "t/s", series: "tok_s"},
   // #5484: what the load is (NVML, amdgpu and the Mac report time busy, not compute in use)
-  {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100,
-   hint: "Share of the time the GPU had work to do. It does not say how much of its compute is in use."},
-  {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
-  {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
-  {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
-  {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
-  {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
-  {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "gpu", label: "GPU load", lkey: "mon.card.gpu", icon: "gpu", unit: "%", series: "gpu_util", max: 100,
+   hint: "Share of the time the GPU had work to do. It does not say how much of its compute is in use.", hkey: "mon.card.gpuHint"},
+  {key: "vram", label: "VRAM", lkey: "mon.card.vram", icon: "layers", unit: "GB", series: "gpu_mem_used"},
+  {key: "temp", label: "GPU temp", lkey: "mon.card.temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
+  {key: "power", label: "Power", lkey: "mon.card.power", icon: "bolt", unit: "W", series: "gpu_power"},
+  {key: "pcie", label: "PCIe", lkey: "mon.card.pcie", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
+  {key: "cpu", label: "CPU", lkey: "mon.card.cpu", icon: "cpu", unit: "%", series: "cpu", max: 100},
+  {key: "disk", label: "Disk read", lkey: "mon.card.disk", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
   <div class="st-card metric-card${m.key === "model" ? " model-card" : ""}"><div class="st-metric">
-    <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
+    <span class="st-metric__label" id="ml-${m.key}"${m.hint ? ` title="${esc(m.hint)}"` : ""}>${icon(m.icon, "st-icon st-icon--sm")}<span class="ml-txt">${esc(m.label)}</span></span>
     ${m.key === "speed" ? `<div class="speed-values">
       <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span><span class="st-metric__sub speed-range" id="sr-speed"></span></div>
       <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span><span class="st-metric__sub speed-range" id="sr-prefill"></span></div>
@@ -159,6 +160,15 @@ $("metrics").innerHTML = METRICS.map((m) => `
       ${m.key === "speed" ? `<g id="sp-prefill" class="speed-prefill"><path class="area" fill="currentColor" opacity=".12"/>
       <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
       stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>`}</div></div>`).join("");
+function renderMetricLabels() {
+  for (const m of METRICS) {
+    const el = $(`ml-${m.key}`);
+    if (!el) continue;
+    const t = el.querySelector(".ml-txt");
+    if (t) t.textContent = tl(m.lkey, m.label);
+    if (m.hint) el.title = tl(m.hkey, m.hint);
+  }
+}
 
 function spark(id, values, max) {
   const svg = $(id);
@@ -387,7 +397,7 @@ function render(m) {
 function since(t) {
   if (!t) return "";
   const s = Math.max(0, Date.now() / 1000 - t);
-  return s < 60 ? "just now" : s < 3600 ? `${fmt(s / 60)} min ago` : `${fmt(s / 3600, 1)} h ago`;
+  return s < 60 ? tl("mon.justNow", "just now") : s < 3600 ? tl("mon.minAgo", "{n} min ago", {n: fmt(s / 60)}) : tl("mon.hAgo", "{n} h ago", {n: fmt(s / 3600, 1)});
 }
 function renderConvCache(c) {
   $("cc-card").hidden = !c;
@@ -401,28 +411,28 @@ function renderConvCache(c) {
     $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
     $("cc-mem-bar").style.width = pct(c.bytes, budget);
   }
-  $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
-  const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";
-  const event = c.last_event ? `${c.last_event === "parked" ? "Parked" : "Restored"} ${fmt(c.last_tokens)} tokens, ${since(c.last_at)}` : null;
+  $("cc-sum").textContent = c.requests ? tl("mon.ccSum", "{reused} of {total} requests reused part of their prompt", {reused: fmt(c.requests_reused), total: fmt(c.requests)}) : "";
+  const share = c.prompt_tokens ? tl("mon.ccReusedShare", " ({pct}% of all prompt tokens)", {pct: fmt((100 * c.reused_tokens) / c.prompt_tokens)}) : "";
+  const event = c.last_event ? `${c.last_event === "parked" ? tl("mon.ccEventParked", "Parked") : tl("mon.ccEventRestored", "Restored")} ${fmt(c.last_tokens)} tokens, ${since(c.last_at)}` : null;
   facts($("cc-facts"), [
-    ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
-    ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
-    ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
-    ["Last switch", c.enabled ? event : null],
+    [tl("mon.ccLastReq", "Last request"), c.last_prompt != null ? tl("mon.ccLastReqVal", "{reused} of {prompt} prompt tokens reused", {reused: fmt(c.last_reused || 0), prompt: fmt(c.last_prompt)}) : null],
+    [tl("mon.ccReusedSince", "Reused since start"), c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
+    [tl("mon.ccParksRestores", "Parked / restored"), c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? tl("mon.ccEvicted", " · {n} evicted", {n: fmt(c.evictions)}) : ""}` : null],
+    [tl("mon.ccLastSwitch", "Last switch"), c.enabled ? event : null],
   ]);
   $("cc-note").textContent = c.enabled
-    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
-    : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
+    ? tl("mon.ccNoteOn", "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full.")
+    : tl("mon.ccNoteOff", "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).");
 }
 
 function renderTotals(t) {
   if (!t || !t.requests) return "";
-  const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
+  const sinceStr = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
   const read = t.prompt_tokens - t.reused;
-  const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s` : "";
-  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
-  return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
-         `${fmt(t.output_tokens)} written${oSpeed}`;
+  const ps = t.prompt_ms > 0 && read > 0 ? tl("mon.totalsAt", " at {rate} tok/s", {rate: fmt(read / (t.prompt_ms / 1000))}) : "";
+  const os = t.decode_ms > 0 && t.output_tokens > 0 ? tl("mon.totalsAt", " at {rate} tok/s", {rate: fmt(t.output_tokens / (t.decode_ms / 1000), 1)}) : "";
+  return tl("mon.totals", "Since {since}: {reqs} requests · {read} prompt tokens read{ps} ({reused} reused) · {out} written{os}",
+            {since: sinceStr, reqs: fmt(t.requests), read: fmt(read), ps, reused: fmt(t.reused), out: fmt(t.output_tokens), os});
 }
 /* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
    from ONE card: its generation, width and the generation it can reach), else the top-level fields (one card, or a server from before it).
@@ -467,8 +477,8 @@ function fillSpeedRange() {
   const range = speedRange([...speedWin.values()]);
   for (const [id, key, d] of [["sr-speed", "decode", 1], ["sr-prefill", "prefill", 0]]) {
     const r = range[key], el = $(id);
-    el.textContent = r ? `min ${fmt(r.min, d)} · max ${fmt(r.max, d)}` : "";
-    el.title = r ? `The slowest and the fastest of the last ${fmt(r.n)} requests. The server keeps up to 500.` : "";
+    el.textContent = r ? tl("mon.minMax", "min {min} · max {max}", {min: fmt(r.min, d), max: fmt(r.max, d)}) : "";
+    el.title = r ? tl("mon.minMaxTip", "The slowest and the fastest of the last {n} requests. The server keeps up to 500.", {n: fmt(r.n)}) : "";
   }
 }
 // Power and temperature averages (#4968): a sample is taken at each poll while the server is working (queued, reading or generating;
@@ -504,16 +514,17 @@ function sampleHw(hw, working, key) {
   const avg = hwAverages(hwWin), span = spanText(avg.seconds);
   const pe = $("sr-power");
   if (pe) {
-    pe.textContent = avg.power != null ? `avg ${fmt(avg.power)} W` : "";
-    pe.title = avg.power != null ? `Average power while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
+    pe.textContent = avg.power != null ? tl("mon.avgPower", "avg {v} W", {v: fmt(avg.power)}) : "";
+    pe.title = avg.power != null ? tl("mon.avgPowerTip", "Average power while the server was working, over the {span} this page has watched. Idle time is left out.", {span}) : "";
   }
   const te = $("sr-temp");
   if (te) {
     const any = avg.temps.some((x) => x != null);
-    te.textContent = any ? `avg ${avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ")}` : "";
+    const v = avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ");
+    te.textContent = any ? tl("mon.avgTemp", "avg {v}", {v}) : "";
     const names = hwWin.length ? hwWin[hwWin.length - 1].names : [];
     const detail = avg.temps.map((x, i) => (x == null || !names[i] ? null : `${names[i]}: ${fmt(x)} °C`)).filter(Boolean).join(" · ");
-    te.title = any ? `${detail ? detail + "\n" : ""}Average temperature of each card while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
+    te.title = any ? `${detail ? detail + "\n" : ""}${tl("mon.avgTempTip", "Average temperature of each card while the server was working, over the {span} this page has watched. Idle time is left out.", {span})}` : "";
   }
 }
 
@@ -570,21 +581,21 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     b.classList.toggle("on", lit);
   }
   const prog = $("state-progress");
-  let label = "Waiting for a request", detail = "", pct = 0;
+  let label = tl("mon.waiting", "Waiting for a request"), detail = "", pct = 0;
   if (modelOp === "load" || (busy != null && live.state === "unloaded" && !imageNow)) {
-    label = "Loading";
+    label = tl("mon.loading", "Loading");
     delete prog.dataset.tone;
-    detail = "The model is loading.";
+    detail = tl("mon.loadingDetail", "The model is loading.");
   } else if (imageNow && (live.state === "unloaded" || live.state === "reading" || live.state === "generating" || live.state === "idle")) {
-    label = live.state === "unloaded" ? "Loading" : "Generating image";
+    label = live.state === "unloaded" ? tl("mon.loading", "Loading") : tl("mon.genImage", "Generating image");
     delete prog.dataset.tone;
-    detail = live.state === "unloaded" ? "The model is loading." : "An image is generating. It finishes on its own.";
+    detail = live.state === "unloaded" ? tl("mon.loadingDetail", "The model is loading.") : tl("mon.genImageDetail", "An image is generating. It finishes on its own.");
   } else if (modelOp === "unload") {
-    label = "Unloading";
+    label = tl("mon.unloading", "Unloading");
     delete prog.dataset.tone;
-    detail = "Freeing the GPU.";
+    detail = tl("mon.unloadingDetail", "Freeing the GPU.");
   } else if (live.state === "reading") {
-    label = "Reading prompt";
+    label = tl("mon.readingPrompt", "Reading prompt");
     prog.dataset.tone = "info";
     if (live.prompt_total) {
       pct = (100 * live.prompt_read) / live.prompt_total;
@@ -593,17 +604,19 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
       detail = `${fmt(live.prompt_tokens)} tokens`;
     }
   } else if (live.state === "generating") {
-    label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
+    const ph = (live.phase || "").toLowerCase();
+    label = ph ? tl(`mon.phase.${ph}`, live.phase[0].toUpperCase() + live.phase.slice(1)) : tl("mon.phase.generating", "Generating");
     delete prog.dataset.tone;
     pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
     detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
   } else if (live.state === "unloaded") {
-    label = "Unloaded";
+    label = tl("mon.stUnloaded", "Unloaded");
     delete prog.dataset.tone;
-    detail = "Load brings it back. A message does too.";
+    detail = tl("mon.unloadedDetail", "Load brings it back. A message does too.");
   } else if (last) {
     delete prog.dataset.tone;
-    detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
+    const rate = last.decode_tok_s ? tl("mon.lastAt", " at {rate} tok/s", {rate: fmt(last.decode_tok_s, 1)}) : "";
+    detail = tl("mon.lastSummary", "last: {n} tokens{rate}", {n: fmt(last.output_tokens), rate});
   }
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
@@ -617,11 +630,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
   const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
+            live.state === "generating" ? tl("mon.decodeNow", "Decode now") : avgDecode != null ? tl("mon.decodeAvg", "Decode · run average") : last ? tl("mon.decodeLast", "Decode last request") : tl("mon.decode", "Decode"));
   const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
+            live.state === "reading" ? tl("mon.prefillNow", "Prefill now") : live.state === "generating" ? tl("mon.prefillThis", "Prefill this request") : avgPrefill != null ? tl("mon.prefillAvg", "Prefill · run average") : last ? tl("mon.prefillLast", "Prefill last request") : tl("mon.prefill", "Prefill"));
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
   if (speedWinSince !== (totals && totals.since)) { speedWin = new Map(); speedWinSince = totals && totals.since; pullSpeedWindow(); }
@@ -632,23 +645,23 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index} ${f(g)}`).join(" · ");
   const multi = (hw.gpus || []).length > 1;
   setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
-            multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));
+            multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? tl("mon.notAvail", "not available") : ""));
   spark("sp-gpu", h.gpu_util, 100);
   setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
             multi ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`))
-                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : ""));
+                  : eng.expert_slots ? tl("mon.expertsCached", "{n} experts cached", {n: fmt(eng.expert_slots)}) : (st.gpu_note ? tl("mon.notAvail", "not available") : ""));
   spark("sp-vram", h.gpu_mem_used, hw.gpu_mem_total);
   // #5457: a card the server cannot read (a Mac has no temperature or power without root and no PCIe link; a Windows AMD card)
   // says so, with the server's own reason, whether or not the GPU has a name
   const unread = (v) => v == null && !multi && !!st.gpu_note;
   setMetric("temp", hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C",
-            multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : unread(hw.gpu_temp) ? "not available" : "",
+            multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : unread(hw.gpu_temp) ? tl("mon.notAvail", "not available") : "",
             unread(hw.gpu_temp) ? st.gpu_note : "");
   spark("sp-temp", h.gpu_temp, 90);
   setMetric("power", hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
             multi ? per((g) => (g.power == null ? "–" : `${fmt(g.power)} W` +
-                                             (g.power_limit ? ` of ${fmt(g.power_limit)} W limit` : "")))
-                  : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit` : unread(hw.gpu_power) ? "not available" : "",
+                                             (g.power_limit ? ` · ${tl("mon.powerLimit", "of {n} W limit", {n: fmt(g.power_limit)})}` : "")))
+                  : hw.gpu_power_limit ? tl("mon.powerLimit", "of {n} W limit", {n: fmt(hw.gpu_power_limit)}) : unread(hw.gpu_power) ? tl("mon.notAvail", "not available") : "",
             unread(hw.gpu_power) ? st.gpu_note : "");
   spark("sp-power", h.gpu_power, hw.gpu_power_limit);
   // each card trains its own link: with several cards the big number is the weakest card's and the line under it
@@ -668,19 +681,20 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const rx = hw.gpu_pcie_rx_mb == null ? ""
            : `${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s`;
   setMetric("pcie", gen ? `Gen${gen}` : null, width,
-            multi ? `${per(link)}${rx ? ` · ${rx} total` : ""}`
-                  : rx === "" ? (unread(gen || null) ? "not available" : "") : `to GPU ${rx}` +
-                  (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""),
+            multi ? `${per(link)}${rx ? ` · ${rx}` : ""}`
+                  : rx === "" ? (unread(gen || null) ? tl("mon.notAvail", "not available") : "") : tl("mon.toGpu", "to GPU {v}", {v: rx}) +
+                  (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? tl("mon.idleGen", " · idle Gen{g}", {g: hw.gpu_pcie_gen}) : ""),
             unread(gen || null) ? st.gpu_note : "");
   spark("sp-pcie", h.gpu_pcie_rx_mb);
-  setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
+  const coresStr = st.cores ? tl("mon.cpuCores", "{n} cores · ", {n: st.cores}) : "";
+  setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? tl("mon.cpuThreads", "{cores}{threads} threads", {cores: coresStr, threads: st.threads}) : "");
   spark("sp-cpu", h.cpu, 100);
   if (hw.disk_read_mb == null) {
-    setMetric("disk", null, "", st.psutil ? "" : "needs psutil (setup installs it)");
+    setMetric("disk", null, "", st.psutil ? "" : tl("mon.needsPsutil", "needs psutil (setup installs it)"));
   } else {
     const big = hw.disk_read_mb >= 1000;
     setMetric("disk", big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
-              hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
+              hw.disk_write_mb == null ? "" : tl("mon.diskWrite", "write {v} MB/s", {v: fmt(hw.disk_write_mb, 1)}));
   }
   spark("sp-disk", h.disk_read_mb);
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
@@ -688,30 +702,30 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 
   // the model card (#4968, from PR #4968 by noahark): which model this is (the name appears nowhere else on this tab) and the averages of
   // the server's own totals since it started. Tooltips are plain title= text, like the rest of this tab.
-  $("ml-model").title = "Which model this server runs. Apps ask for it by this exact name.";
+  $("ml-model").title = tl("mon.modelTip", "Which model this server runs. Apps ask for it by this exact name.");
   $("mv-model").textContent = eng.model || "–";
   $("mv-model").title = eng.model || "";
-  $("ms-model").textContent = [eng.max_context ? `${ctxfmt(eng.max_context)} context` : null,
-                               eng.version ? `engine v${eng.version}` : null].filter(Boolean).join(" · ");
-  $("ms-model").title = "The context window this model runs with, and the engine's version.";
+  $("ms-model").textContent = [eng.max_context ? tl("mon.modelCtx", "{ctx} context", {ctx: ctxfmt(eng.max_context)}) : null,
+                               eng.version ? tl("mon.modelEng", "engine v{v}", {v: eng.version}) : null].filter(Boolean).join(" · ");
+  $("ms-model").title = tl("mon.modelSubTip", "The context window this model runs with, and the engine's version.");
   const avg = [];
   if (totals && totals.requests) {
     const read = totals.prompt_tokens - totals.reused;
-    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
-              "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."]);
-    avg.push(["Prefill avg", totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
-              "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out."]);
-    avg.push(["Per request", `${fmt(totals.prompt_tokens / totals.requests)} in · ${fmt(totals.output_tokens / totals.requests, 1)} out`,
-              "The average prompt and answer length of one request."]);
-    avg.push(["Prompt reused", totals.prompt_tokens ? `${fmt((100 * totals.reused) / totals.prompt_tokens)}%` : "–",
-              "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast."]);
+    avg.push([tl("mon.mfDecodeAvg", "Decode avg"), totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
+              tl("mon.mfDecodeTip", "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted.")]);
+    avg.push([tl("mon.mfPrefillAvg", "Prefill avg"), totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
+              tl("mon.mfPrefillTip", "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out.")]);
+    avg.push([tl("mon.mfPerReq", "Per request"), tl("mon.mfPerReqVal", "{in} in · {out} out", {in: fmt(totals.prompt_tokens / totals.requests), out: fmt(totals.output_tokens / totals.requests, 1)}),
+              tl("mon.mfPerReqTip", "The average prompt and answer length of one request.")]);
+    avg.push([tl("mon.mfReused", "Prompt reused"), totals.prompt_tokens ? `${fmt((100 * totals.reused) / totals.prompt_tokens)}%` : "–",
+              tl("mon.mfReusedTip", "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast.")]);
     const t0 = new Date(totals.since * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
-    avg.push(["Since", `${t0} · ${fmt(totals.requests)} requests`,
-              "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it."]);
+    avg.push([tl("mon.mfSince", "Since"), tl("mon.mfSinceVal", "{t} · {n} requests", {t: t0, n: fmt(totals.requests)}),
+              tl("mon.mfSinceTip", "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it.")]);
   }
   $("model-facts").innerHTML = avg.length
     ? avg.map(([k, v, tip]) => `<span class="mf-k" title="${esc(tip)}">${esc(k)}</span><span class="mf-v">${esc(v)}</span>`).join("")
-    : `<span class="mf-k mf-k--wide">Averages start with the first request.</span>`;
+    : `<span class="mf-k mf-k--wide">${esc(tl("mon.mfEmpty", "Averages start with the first request."))}</span>`;
 
   // context fill (#4636): the running request in its parts, else the last one
   renderContext(live, eng, last, on);
@@ -731,13 +745,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const anyHit = requests.some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
   if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="${anyHit ? 11 : 10}" class="muted">${esc(tr("monitor.noRequests", "No requests yet"))}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="${anyHit ? 11 : 10}" class="muted">${esc(tl("monitor.noRequests", "No requests yet"))}</td></tr>`;
   } else {
-    const badge = {stop: ["", tr("monitor.stDone", "Done")], length: ["", tr("monitor.stMax", "Max tokens")], cancel: ["st-badge--queued", tr("monitor.stStopped", "Stopped")],
-                   disconnect: ["st-badge--queued", tr("monitor.stClosed", "Closed")], error: ["st-badge--error", tr("monitor.stError", "Error")],
-                   timeout: ["st-badge--queued", tr("monitor.stTimeout", "Timeout")]};
-    const effLabel = {none: tr("monitor.effOff", "Off"), off: tr("monitor.effOff", "Off"), low: tr("monitor.effLow", "Low"),
-                      medium: tr("monitor.effMed", "Med"), high: tr("monitor.effHigh", "High"), max: tr("monitor.effMax", "Max")};
+    const badge = {stop: ["", tl("monitor.stDone", "Done")], length: ["", tl("monitor.stMax", "Max tokens")], cancel: ["st-badge--queued", tl("monitor.stStopped", "Stopped")],
+                   disconnect: ["st-badge--queued", tl("monitor.stClosed", "Closed")], error: ["st-badge--error", tl("monitor.stError", "Error")],
+                   timeout: ["st-badge--queued", tl("monitor.stTimeout", "Timeout")]};
+    const effLabel = {none: tl("monitor.effOff", "Off"), off: tl("monitor.effOff", "Off"), low: tl("monitor.effLow", "Low"),
+                      medium: tl("monitor.effMed", "Med"), high: tl("monitor.effHigh", "High"), max: tl("monitor.effMax", "Max")};
     body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
       const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
@@ -768,7 +782,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const all = $("req-all");
   kept = kept == null ? requests.length : kept;
   all.hidden = kept <= 12;
-  all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
+  all.textContent = reqShowAll ? tl("mon.showFewer", "Show fewer") : tl("mon.showAll", "Show all ({n})", {n: kept});
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
 }
@@ -789,27 +803,27 @@ function projectionText(c) {
 function renderAbout(eng, hw, st) {
   const kv = {int8: "8-bit", q4_0: "4-bit (Hadamard-rotated)", fp16: "16-bit"}[eng.kv] || eng.kv;
   facts($("facts-engine"), [
-    ["Model", eng.model],
-    ["Engine", eng.version ? `v${eng.version}` : "built from source"],
-    ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
-    ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
-    ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
+    [tl("about.fModel", "Model"), eng.model],
+    [tl("about.fEngine", "Engine"), eng.version ? `v${eng.version}` : tl("about.fEngineSrc", "built from source")],
+    [tl("about.fContext", "Context"), eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
+    [tl("about.fKv", "KV cache"), kv ? `${kv}${eng.kv_resident ? tl("about.fKvStream", ", streamed: {n} positions per layer in VRAM, the rest in RAM", {n: fmt(eng.kv_resident)}) : tl("about.fKvAll", ", all in VRAM")}` : null],
+    [tl("about.fExperts", "Experts in VRAM"), eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
     // #5080: the MTP line only when the MTP is the drafter (eng.drafting, strata_control/drafting.py engine_info; an engine too old to say had only the MTP)
-    ["Speculation", eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
-    ["Images", eng.images ? "on" : "off"],
-    ["Experimental speed projection", projectionText(eng.cvec)],
+    [tl("about.fSpec", "Speculation"), eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? tl("about.fSpecVal", "MTP drafts up to {n} tokens{lookup}", {n: Math.max(0, (eng.mtp_max || eng.spec) - 1), lookup: eng.lookup ? tl("about.fSpecLookup", ", prompt lookup on") : ""}) : null],
+    [tl("about.fImages", "Images"), eng.images ? tl("about.onOpt", "on") : tl("about.offOpt", "off")],
+    [tl("about.fEsp", "Experimental speed projection"), projectionText(eng.cvec)],
   ]);
   facts($("facts-hw"), [
     // #5457: the server's reason for the readings it lacks is shown beside a named GPU too (a Mac always has a name)
-    ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}${st.gpu_note ? ` · ${st.gpu_note}` : ""}` : (st.gpu_note || "not readable (NVML)")],
-    ["CPU", st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${st.threads} threads` : ""}` : null],
-    ["RAM", hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : null],
+    [tl("about.fGpu", "GPU"), st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}${st.gpu_note ? ` · ${st.gpu_note}` : ""}` : (st.gpu_note || "not readable (NVML)")],
+    [tl("about.fCpu", "CPU"), st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${tl("mon.cpuThreads", "{cores}{threads} threads", {cores: "", threads: st.threads})}` : ""}` : null],
+    [tl("about.fRam", "RAM"), hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : null],
   ]);
   const base = location.origin;
   facts($("facts-api"), [
-    ["OpenAI base URL", `${base}/v1`, true],
-    ["Anthropic base URL", base, true],
-    ["Model name", eng.model, true],
+    [tl("about.fOpenAi", "OpenAI base URL"), `${base}/v1`, true],
+    [tl("about.fAnthropic", "Anthropic base URL"), base, true],
+    [tl("about.fModelName", "Model name"), eng.model, true],
   ]);
 }
 document.addEventListener("click", (e) => {
@@ -832,21 +846,22 @@ async function loadMcp() {
   clearTimeout(mcpRetry);                          // right after the start, servers may still be starting (npx downloads)
   if ((mcpInfo.servers || []).some((s) => s.status === "starting")) mcpRetry = setTimeout(loadMcp, 3000);
 }
-const MCP_STATE = {ready: ["st-badge--generating", "Connected"], starting: ["st-badge--reading", "Starting"],
-                   failed: ["st-badge--error", "Failed"], stopped: ["st-badge--queued", "Stopped"], idle: ["", "Waiting"]};
+const MCP_STATE = {ready: ["st-badge--generating", "mon.mcpConnected", "Connected"], starting: ["st-badge--reading", "mon.mcpStarting", "Starting"],
+                   failed: ["st-badge--error", "mon.mcpFailed", "Failed"], stopped: ["st-badge--queued", "mon.mcpStopped", "Stopped"], idle: ["", "mon.mcpWaiting", "Waiting"]};
 function renderMcp() {
   const servers = mcpInfo.servers || [];
   $("mcp-card").hidden = !servers.length;
   $("mcp-row").hidden = !servers.length;
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
-  $("mcp-sum").textContent = servers.length ? `${fmt(mcpInfo.tools)} tools · ${ready.length} of ${servers.length} servers connected` : "";
-  $("mcp-row-sub").textContent = mcpInfo.tools ? `${fmt(mcpInfo.tools)} tools from ${ready.map((s) => s.name).join(", ")}; the model calls them when it decides to`
-                                               : "no server is connected yet (see the Monitor)";
+  $("mcp-sum").textContent = servers.length ? tl("mon.mcpSum", "{tools} tools · {ready} of {total} servers connected", {tools: fmt(mcpInfo.tools), ready: ready.length, total: servers.length}) : "";
+  $("mcp-row-sub").textContent = mcpInfo.tools ? tl("mon.mcpSub", "{tools} tools from {names}; the model calls them when it decides to", {tools: fmt(mcpInfo.tools), names: ready.map((s) => s.name).join(", ")})
+                                               : tl("mon.mcpSubNone", "no server is connected yet (see the Monitor)");
   $("mcp-list").innerHTML = servers.map((s) => {
-    const [cls, text] = MCP_STATE[s.status] || ["", s.status];
+    const stEntry = MCP_STATE[s.status];
+    const cls = stEntry ? stEntry[0] : "", text = stEntry ? tl(stEntry[1], stEntry[2]) : s.status;
     const info = s.info && s.info.name ? ` · ${s.info.name}${s.info.version ? ` ${s.info.version}` : ""}` : "";
     return `<div class="mcp-server"><div class="mcp-server__head"><span class="st-badge ${cls}">${esc(text)}</span>` +
-      `<strong>${esc(s.name)}</strong><span class="muted small">${esc(s.transport)} · ${fmt(s.tools.length)} tools${esc(info)}</span></div>` +
+      `<strong>${esc(s.name)}</strong><span class="muted small">${esc(s.transport)} · ${esc(tl("mon.mcpTools", "{n} tools", {n: fmt(s.tools.length)}))}${esc(info)}</span></div>` +
       (s.error ? `<div class="msg-error">${esc(s.error)}</div>` : "") +
       (s.tools.length ? `<div class="mcp-server__tools">${s.tools.map((t) => `<span class="chip" title="${esc(t.description || "")}">${esc(t.tool)}</span>`).join("")}</div>` : "") +
       `</div>`;
@@ -864,23 +879,25 @@ async function loadConfig() {
   const c = await r.json();
   cfgKeys = c.keys || [];
   $("cfg-file").textContent = c.file || "";
+  const defLabel = tl("about.defaultOpt", "default"), onLabel = tl("about.onOpt", "on"), offLabel = tl("about.offOpt", "off");
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
     const id = `cfg-${i}`, v = k.value;
+    const help = tl(`cfg.help.${k.key}`, k.help);
     let input;
     if (k.kind === "profiles" && window.StrataLocalExt) {
-      return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}<code>${esc(k.key)}</code></label>${window.StrataLocalExt.renderProfilesField(k, id)}`;
+      return `<label for="${id}" title="${esc(help)}">${esc(help)}<code>${esc(k.key)}</code></label>${window.StrataLocalExt.renderProfilesField(k, id)}`;
     }
     if (k.kind === "bool" || k.kind === "enum") {
-      const opts = k.kind === "bool" ? [["true", "on"], ["false", "off"]] : k.choices.map((x) => [x, x]);
+      const opts = k.kind === "bool" ? [["true", onLabel], ["false", offLabel]] : k.choices.map((x) => [x, x]);
       const cur = v == null ? "" : String(v);
-      input = `<select class="st-input" id="${id}"><option value=""${cur === "" ? " selected" : ""}>default</option>` +
+      input = `<select class="st-input" id="${id}"><option value=""${cur === "" ? " selected" : ""}>${esc(defLabel)}</option>` +
         opts.map(([val, text]) => `<option value="${esc(val)}"${cur === val ? " selected" : ""}>${esc(text)}</option>`).join("") + `</select>`;
     } else {
       const text = v == null ? "" : Array.isArray(v) ? v.join(", ") : String(v);
       input = `<input class="st-input" id="${id}" ${k.kind === "number" ? 'type="number" step="any" min="0"' : 'type="text"'} ` +
-        `value="${esc(text)}" placeholder="default" autocomplete="off">`;
+        `value="${esc(text)}" placeholder="${esc(defLabel)}" autocomplete="off">`;
     }
-    return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}<code>${esc(k.key)}</code></label>${input}`;
+    return `<label for="${id}" title="${esc(help)}">${esc(help)}<code>${esc(k.key)}</code></label>${input}`;
   }).join("");
   $("cfg-card").hidden = false;
 }
@@ -899,7 +916,7 @@ $("cfg-save").addEventListener("click", async () => {
     const old = Array.isArray(k.value) ? k.value.join(", ") : k.value;
     if (JSON.stringify(v) !== JSON.stringify(old ?? null)) set[k.key] = v;
   });
-  if (!Object.keys(set).length) { $("cfg-msg").textContent = "Nothing changed."; return; }
+  if (!Object.keys(set).length) { $("cfg-msg").textContent = tl("about.nothingChanged", "Nothing changed."); return; }
   try {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set})});
     const b = await r.json();
@@ -911,11 +928,11 @@ $("cfg-save").addEventListener("click", async () => {
         (hot.length && restart.length ? "；" : "") +
         (restart.length ? `已保存 (${restart.join(", ")})，重启模型后生效` : "") +
         `（备份：${b.file}.bak）`
-      : "Nothing changed.";
+      : tl("about.nothingChanged", "Nothing changed.");
     loadConfig();
   } catch (e) {
     $("cfg-msg").textContent = "";
-    toast("error", "Not saved", String(e.message || e), 6000);
+    toast("error", tl("about.notSaved", "Not saved"), String(e.message || e), 6000);
   }
 });
 
@@ -1824,10 +1841,13 @@ const urlLang = new URLSearchParams(location.search).get("lang");
 $("lang").innerHTML = StrataI18n.LANGUAGES.map(([code, name]) => `<option value="${esc(code)}">${esc(name)}</option>`).join("");
 function showLanguage() {
   $("lang").value = StrataI18n.lang;
+  renderMetricLabels();
   renderEmptyChat();
   setSidebar(sidebarOpen, false);
   outputs();
   renderChat();
+  renderMcp();
+  if (tab === "about") loadConfig();
   setBusy(!!busy);
   if (lastMetrics) render(lastMetrics);
 }
@@ -1841,6 +1861,7 @@ $("lang").onchange = async () => {
 async function start() {
   await StrataI18n.setLanguage(urlLang || store.get("lang", "en"));
   $("lang").value = StrataI18n.lang;
+  renderMetricLabels();
   renderEmptyChat();
   initChats();
   if (settings.chatList) await setChatList(true, false);       // the saved-chats list is read before the first draw
