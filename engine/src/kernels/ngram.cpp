@@ -494,7 +494,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                 auto worker = [&]() {
                     HANDLE h = CreateFileW(wpath.data(), GENERIC_READ,
                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                     if (h == INVALID_HANDLE_VALUE) { ok.store(false, std::memory_order_release); return; }
                     for (;;) {
                         if (!ok.load(std::memory_order_acquire)) break;
