@@ -47,6 +47,8 @@ EDITABLE = [
     ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
+    ("parallel", "1..8",
+     "Concurrent batch slots (1 = single slot, 2-8 = batched decode; takes effect on next start)"),
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
@@ -75,7 +77,7 @@ def view(cfg: dict, path: str | Path) -> dict:
     for key, kind, help_ in EDITABLE:
         k = kind[0] if isinstance(kind, tuple) else kind
         out.append({"key": key, "value": value_of(cfg, key), "help": help_,
-                    "kind": "number" if k in ("sampling", "vision", "arg", "int>=0", "num>=0") else k,
+                    "kind": "number" if k in ("sampling", "vision", "arg", "int>=0", "num>=0", "1..8") else k,
                     **({"choices": kind[1]} if k == "enum" else {})})
     return {"file": Path(path).name, "keys": out,
             "note": "Saved to the run config; used from the next start of the model."}
@@ -117,6 +119,8 @@ def check(key: str, v, cfg: dict):
         return _local_profiles.clean_model_profiles(v, cfg.get("model_name"), cfg.get("aliases"))
     if k == "int>=0":
         return _number(key, v, whole=True)
+    if k == "1..8":
+        return _number(key, v, whole=True, lo=1, hi=8)
     if k == "num>=0":
         return _number(key, v)
     if k == "arg":

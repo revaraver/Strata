@@ -217,6 +217,7 @@
     "cfg.help.engine_silence_s": "引擎静默无输出多少秒后判定超时中止（默认 300 秒，0 = 一直等待）",
     "cfg.help.api_monitor": "在内存中保留最近 100 条请求的完整输入/输出供 /monitor 调试页查看",
     "cfg.help.open_browser": "模型就绪后自动打开浏览器页面",
-    "cfg.help.vram_reserve_mib": "引擎为其他程序预留的空闲显存 MiB（引擎默认 700）"
+    "cfg.help.vram_reserve_mib": "引擎为其他程序预留的空闲显存 MiB（引擎默认 700）",
+    "cfg.help.parallel": "并发槽位数（1 = 单槽，高上下文高频工具调用推荐；2–8 = 多槽并行解码，每槽约占 1 GB 显存 + 3 GB 内存；保存后下次启动生效）"
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

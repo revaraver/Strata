@@ -57,6 +57,7 @@ class Apply(unittest.TestCase):
                         {"sampling.temperature": -1}, {"sampling.top_p": 0}, {"sampling.top_k": 65},
                         {"sampling.min_p": 2}, {"reasoning_budget_tokens": 1.5}, {"fit_max_tokens": "yes"},
                         {"effort_position": "middle"}, {"vram_reserve_mib": -5}, {"idle_unload_s": True},
+                        {"parallel": 0}, {"parallel": 9}, {"parallel": 1.5}, {"parallel": True},
                         {"aliases": [1]}, {}, None, ["x"]):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 runconfig.apply(CFG, changes)
@@ -71,6 +72,10 @@ class Apply(unittest.TestCase):
         got = {k["key"]: k for k in v["keys"]}
         self.assertEqual(got["sampling.temperature"]["value"], 0.7)
         self.assertEqual(got["vram_reserve_mib"]["value"], 1500)
+        self.assertEqual(got["parallel"]["kind"], "number")
+        new_p, ch_p = runconfig.apply(CFG, {"parallel": 3})
+        self.assertEqual(new_p["parallel"], 3)
+        self.assertEqual(ch_p, ["parallel"])
         self.assertIsNone(got["fit_max_tokens"]["value"])
         self.assertEqual(got["anthropic_thinking"]["choices"], ["model", "on_request"])
         self.assertNotIn("api_key", got)

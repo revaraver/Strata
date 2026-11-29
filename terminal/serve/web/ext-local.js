@@ -363,9 +363,101 @@
     rtLink.hidden = !m.reasoning_translation;
   }
 
+  // ------------------------------------------------------------------ 3. Live Batch Concurrency & Aggregate Decode Strip
+  const BATCH_STATE = { peakTokS: 0, since: null };
+
+  function fmtK(n) {
+    if (n == null || !Number.isFinite(n)) return "";
+    return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n));
+  }
+
+  function ensureBatchStrip() {
+    let el = document.getElementById("ext-batch-strip");
+    if (el) return el;
+    const stateCard = document.querySelector("#view-monitor .state-card");
+    if (!stateCard) return null;
+    el = document.createElement("div");
+    el.id = "ext-batch-strip";
+    el.className = "ext-batch-strip";
+    el.hidden = true;
+    stateCard.appendChild(el);
+    return el;
+  }
+
+  function renderBatchStrip(m, tab) {
+    const el = ensureBatchStrip();
+    if (!el) return;
+    const live = (m && m.live) || {};
+    const par = Number(live.parallel || 0);
+    const show = tab === "monitor" && par > 1;
+    el.hidden = !show;
+    if (!show) return;
+
+    const totalsSince = m && m.totals ? m.totals.since : null;
+    if (totalsSince != null && BATCH_STATE.since !== totalsSince) {
+      BATCH_STATE.since = totalsSince;
+      BATCH_STATE.peakTokS = 0;
+    }
+
+    const slots = Array.isArray(live.slots) ? live.slots : [];
+    const activeSlots = slots.filter((s) => s && s.state && s.state !== "idle").length;
+    const decodingSlots = slots.filter((s) => s && s.state === "decoding");
+    const waiting = Number(live.waiting || 0);
+    const outside = Number(live.outside_slots || 0);
+    const queued = Math.max(waiting, outside);
+
+    const histTok = Array.isArray(m && m.history && m.history.tok_s)
+      ? m.history.tok_s.filter((v) => typeof v === "number" && Number.isFinite(v) && v > 0)
+      : [];
+    const winPeak = histTok.length ? Math.max(...histTok) : 0;
+    const slotsSum = decodingSlots.reduce((acc, s) => acc + (typeof s.tok_s === "number" && s.tok_s > 0 ? s.tok_s : 0), 0);
+
+    // live.tok_s is the server's sliding-window aggregate across all emitting slots when state === "generating".
+    // When one slot is reading (so live.state === "reading" and live.tok_s is null), fall back to the sum of active decoding slots.
+    let aggNow = null;
+    if (live.state === "generating" && typeof live.tok_s === "number" && live.tok_s > 0) {
+      aggNow = live.tok_s;
+    } else if (slotsSum > 0) {
+      aggNow = slotsSum;
+    }
+    const maxNow = Math.max(aggNow || 0, winPeak);
+    if (maxNow > BATCH_STATE.peakTokS) BATCH_STATE.peakTokS = maxNow;
+
+    const slotPills = slots.map((s) => {
+      const idx = s.slot != null ? s.slot : "?";
+      const st = s.state || "idle";
+      if (st === "decoding") {
+        const rate = typeof s.tok_s === "number" ? `${fmtNum(s.tok_s, 1)} t/s` : "解码中";
+        const ctx = s.prompt_tokens ? ` · ${fmtK(s.prompt_tokens)}` : "";
+        return `<span class="ext-slot-pill ext-slot-pill--dec">槽${escHtml(idx)} ${escHtml(rate)}${escHtml(ctx)}</span>`;
+      }
+      if (st === "reading") {
+        const ctx = s.prompt_total ? `${fmtK(s.prompt_read)}/${fmtK(s.prompt_total)}` : fmtK(s.prompt_tokens);
+        return `<span class="ext-slot-pill ext-slot-pill--read">槽${escHtml(idx)} 预填充${ctx ? " " + escHtml(ctx) : ""}</span>`;
+      }
+      return `<span class="ext-slot-pill ext-slot-pill--idle">槽${escHtml(idx)} 空闲</span>`;
+    }).join("");
+
+    const aggText = aggNow != null ? `${fmtNum(aggNow, 1)} tok/s` : "空闲";
+    const peakParts = [];
+    if (winPeak > 0) peakParts.push(`近1分峰值 ${fmtNum(winPeak, 1)}`);
+    if (BATCH_STATE.peakTokS > winPeak + 0.5) peakParts.push(`本页峰值 ${fmtNum(BATCH_STATE.peakTokS, 1)}`);
+    const waitHtml = queued > 0 ? `<span class="ext-batch-wait">槽外排队 ${escHtml(queued)}</span>` : "";
+
+    el.innerHTML =
+      `<div class="ext-batch-main">` +
+        `<span class="ext-batch-kv"><span class="muted">并发槽</span><strong>${escHtml(activeSlots)}/${escHtml(par)}</strong></span>` +
+        waitHtml +
+        `<span class="ext-batch-kv"><span class="muted">聚合解码</span><strong class="ext-batch-agg${aggNow != null ? " is-live" : ""}">${escHtml(aggText)}</strong></span>` +
+        (peakParts.length ? `<span class="ext-batch-peak muted">${escHtml(peakParts.join(" · "))} tok/s</span>` : "") +
+      `</div>` +
+      (slotPills ? `<div class="ext-batch-slots">${slotPills}</div>` : "");
+  }
+
   window.addEventListener("strata:metrics", (ev) => {
     const d = ev.detail || {};
     renderVramCard(d.metrics, d.tab);
+    renderBatchStrip(d.metrics, d.tab);
   });
 
   window.StrataLocalExt = {
