@@ -977,6 +977,7 @@ struct InkCudaModel {
         std::vector<uint8_t> need_sf4_repack(n_total, 0);
         std::vector<uint8_t> use_q8_planar(n_total, 0);
         std::vector<uint8_t> use_q4k_planar(n_total, 0);
+        std::vector<uint8_t> use_q5_planar_dn(n_total, 0);
         std::vector<size_t> eff_bytes(n_total, 0);
         for (int di = 0; di < n_total; ++di) {
             const auto& e = dir[di];
@@ -986,11 +987,13 @@ struct InkCudaModel {
                     bool gpu_ok = false;
                     bool is_q8 = false;
                     bool is_q4k = false;
+                    bool is_q5_dn = false;
                     if (mf.gguf_adapter && il < (int)mf.gguf_adapter->layers.size()) {
                         const auto& lm = mf.gguf_adapter->layers[il];
                         gpu_ok = ink_gguf_has_gpu_kernel(lm.gu_type) && ink_gguf_has_gpu_kernel(lm.dn_type);
                         is_q8  = (!lm.is_nvfp4_to_sf4 && lm.gu_type == 8  && lm.dn_type == 8 && D == kInkHidden && F == kInkInter);
                         is_q4k = (!lm.is_nvfp4_to_sf4 && lm.gu_type == 12 && (lm.dn_type == 8 || lm.dn_type == 6) && D == kInkHidden && F == kInkInter);
+                        is_q5_dn = (is_q4k && lm.dn_type == 6);
                     } else {
                         std::vector<uint8_t> tmp;
                         if (!mf.read_expert_body(di, tmp, err)) return false;
@@ -999,17 +1002,20 @@ struct InkCudaModel {
                         gpu_ok = ink_gguf_has_gpu_kernel(gh.gu_type) && ink_gguf_has_gpu_kernel(gh.dn_type);
                         is_q8  = (gh.gu_type == 8  && gh.dn_type == 8 && D == kInkHidden && F == kInkInter);
                         is_q4k = (gh.gu_type == 12 && (gh.dn_type == 8 || gh.dn_type == 6) && D == kInkHidden && F == kInkInter);
+                        is_q5_dn = (is_q4k && gh.dn_type == 6);
                     }
                     for (int ee = 0; ee < man.c.n_experts && (di + ee) < n_total; ++ee) {
-                        need_sf4_repack[di + ee] = gpu_ok ? 0 : 1;
-                        use_q8_planar[di + ee]   = is_q8  ? 1 : 0;
-                        use_q4k_planar[di + ee]  = is_q4k ? 1 : 0;
+                        need_sf4_repack[di + ee]  = gpu_ok ? 0 : 1;
+                        use_q8_planar[di + ee]    = is_q8  ? 1 : 0;
+                        use_q4k_planar[di + ee]   = is_q4k ? 1 : 0;
+                        use_q5_planar_dn[di + ee] = is_q5_dn ? 1 : 0;
                     }
                 }
             }
             eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const
-                          : (use_q8_planar[di]  ? (size_t)kQ8PlBodyBytes
-                          : (use_q4k_planar[di] ? (size_t)kQ4kPlBodyBytes : (size_t)e.body_bytes));
+                          : (use_q8_planar[di]    ? (size_t)kQ8PlBodyBytes
+                          : (use_q5_planar_dn[di] ? (size_t)kQ4kQ5PlBodyBytes
+                          : (use_q4k_planar[di]   ? (size_t)kQ4kPlBodyBytes : (size_t)e.body_bytes)));
         }
 
         // If Layer-Split is active, partition 24 physical layers across stages & upload compact per-stage trunks!
@@ -1373,6 +1379,9 @@ struct InkCudaModel {
             }
             if (dn_code == FMT_Q8_0_PLANAR) {
                 mi.has_q8_planar = true;
+                mi.has_q8_dn     = true;
+            } else if (dn_code == FMT_Q5_0_PLANAR) {
+                mi.has_q5_planar = true;
             } else if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
                 mi.has_sk = true;
                 mi.sk_dn_mask |= (1u << dn_code);
@@ -1512,8 +1521,9 @@ struct InkCudaModel {
                     bool ev_used[2] = {false, false};
                     for (int il = 0; il < man.c.n_phys; ++il) {
                         const auto& lm = mf.gguf_adapter->layers[il];
-                        const bool is_q4k = (use_q4k_planar[il * E] != 0);
-                        const size_t b_stride = is_q4k ? (size_t)kQ4kPlBodyBytes : (size_t)kQ8PlBodyBytes;
+                        const bool is_q4k   = (use_q4k_planar[il * E] != 0);
+                        const bool is_q5_dn = (use_q5_planar_dn[il * E] != 0);
+                        const size_t b_stride = is_q5_dn ? (size_t)kQ4kQ5PlBodyBytes : (is_q4k ? (size_t)kQ4kPlBodyBytes : (size_t)kQ8PlBodyBytes);
                         const uint32_t d_off  = is_q4k ? kQ4kPlDnOff : kQ8PlDnOff;
                         // Upload layer's 3x128 scale floats once
                         INK_CK(cudaMemcpyAsync(d_sc_buf + 0 * E, lm.gate_scale.data(), (size_t)E * 4, cudaMemcpyHostToDevice, up_st));
@@ -1535,7 +1545,10 @@ struct InkCudaModel {
                                 ev_used[buf_idx] = true;
                                 const size_t base_gpu_off = dst_off[il * E + r0];
                                 if (part == 2) {
-                                    if (lm.dn_type == 6) {
+                                    if (lm.dn_type == 6 && is_q5_dn) {
+                                        k_ink_repack_q5_0_dn_planar<<<dim3(rows, n_e), 256, 0, up_st>>>(
+                                            d_raw_stage, d_sec4, base_gpu_off, stride, n_e, b_stride, d_off);
+                                    } else if (lm.dn_type == 6) {
                                         k_ink_repack_q5_0_dn<<<dim3(rows, n_e), 256, 0, up_st>>>(
                                             d_raw_stage, d_sec4, base_gpu_off, stride, n_e, b_stride, d_off);
                                     } else {
@@ -1547,7 +1560,8 @@ struct InkCudaModel {
                                 } else if (is_q4k) {
                                     k_ink_repack_q4_k_gu<<<dim3(rows, n_e), 256, 0, up_st>>>(
                                         d_raw_stage, d_sec4, base_gpu_off, stride, part, n_e,
-                                        d_sc_buf + 0 * E + r0, d_sc_buf + 1 * E + r0, d_sc_buf + 2 * E + r0);
+                                        d_sc_buf + 0 * E + r0, d_sc_buf + 1 * E + r0, d_sc_buf + 2 * E + r0,
+                                        b_stride);
                                 } else {
                                     k_ink_repack_q8_0_part<<<dim3(rows, n_e), 256, 0, up_st>>>(
                                         d_raw_stage, d_sec4, base_gpu_off, stride, part, n_e,
@@ -1574,7 +1588,7 @@ struct InkCudaModel {
                             d0.body_off = dst_off[di];
                             d0.dn_off   = d_off;
                             d0.gu_code  = is_q4k ? (uint8_t)FMT_Q4K_PLANAR : (uint8_t)FMT_Q8_0_PLANAR;
-                            d0.dn_code  = (uint8_t)FMT_Q8_0_PLANAR;
+                            d0.dn_code  = is_q5_dn ? (uint8_t)FMT_Q5_0_PLANAR : (uint8_t)FMT_Q8_0_PLANAR;
                             d0.tier     = 0;
                             d1.body_off = 0; d1.dn_off = d_off; d1.gu_code = d0.gu_code; d1.dn_code = d0.dn_code; d1.tier = 3;
                             mark_info_fn(moe_info[il], d0.gu_code, d0.dn_code);
@@ -3132,24 +3146,26 @@ struct InkCudaRunner {
                                          (ti0.fmt == FMT_Q8_0_PLANAR && M <= 16 && (K % 32) == 0 && K <= kInkQDim));
         InkMultiProj mp{};
         InkMultiProjQ8Pl mpq{};
-        mp.count = count;
-        mp.cumN[0] = 0;
-        mpq.count = count;
-        mpq.cumN[0] = 0;
-        for (int i = 0; i < count; ++i) {
-            const auto& ti = m.tinfo(names[i]);
-            if (ti.fmt != ti0.fmt || (int)ti.cols() != K) { can_fuse = false; break; }
-            if (cur_attn_fp16 && ((names[i].find(".attn.") != std::string::npos) != is_fp16)) { can_fuse = false; break; }
-            const uint8_t* wptr = m.trunk_ptr_stage(cur_stage, names[i]);
-            mp.W[i] = wptr;
-            mp.Y[i] = Ys[i];
-            mp.N[i] = (int)ti.rows();
-            mp.cumN[i + 1] = mp.cumN[i] + mp.N[i];
-            mpq.Wq[i] = reinterpret_cast<const int8_t*>(wptr);
-            mpq.Wd[i] = reinterpret_cast<const uint16_t*>(wptr + (size_t)ti.rows() * K);
-            mpq.Y[i]  = Ys[i];
-            mpq.N[i]  = (int)ti.rows();
-            mpq.cumN[i + 1] = mpq.cumN[i] + mpq.N[i];
+        if (can_fuse) {
+            mp.count = count;
+            mp.cumN[0] = 0;
+            mpq.count = count;
+            mpq.cumN[0] = 0;
+            for (int i = 0; i < count; ++i) {
+                const auto& ti = m.tinfo(names[i]);
+                if (ti.fmt != ti0.fmt || (int)ti.cols() != K) { can_fuse = false; break; }
+                if (cur_attn_fp16 && ((names[i].find(".attn.") != std::string::npos) != is_fp16)) { can_fuse = false; break; }
+                const uint8_t* wptr = m.trunk_ptr_stage(cur_stage, names[i]);
+                mp.W[i] = wptr;
+                mp.Y[i] = Ys[i];
+                mp.N[i] = (int)ti.rows();
+                mp.cumN[i + 1] = mp.cumN[i] + mp.N[i];
+                mpq.Wq[i] = reinterpret_cast<const int8_t*>(wptr);
+                mpq.Wd[i] = reinterpret_cast<const uint16_t*>(wptr + (size_t)ti.rows() * K);
+                mpq.Y[i]  = Ys[i];
+                mpq.N[i]  = (int)ti.rows();
+                mpq.cumN[i + 1] = mpq.cumN[i] + mpq.N[i];
+            }
         }
         if (can_fuse) {
             const int grid = (mp.cumN[count] + 7) / 8;
@@ -3192,6 +3208,37 @@ struct InkCudaRunner {
                 else if (M <= 8) k_ink_gemv_multi_q8row<8><<<g4, 128, 0, st>>>(mp, X, M, K);
                 else             k_ink_gemv_multi_q8row<16><<<g4, 128, 0, st>>>(mp, X, M, K);
             }
+            return;
+        }
+        // Mixed-format or >5-tensor partition: still fuse same-format subsets (e.g. Q8_0_PLANAR [wq,gate,wk,wv] + BF16 [wr,sink])!
+        if (count > 1 && M <= 16) {
+            bool done[8] = {};
+            const int lim = std::min(count, 8);
+            for (int i = 0; i < lim; ++i) {
+                if (done[i]) continue;
+                const auto& tii = m.tinfo(names[i]);
+                const bool i_fp16 = cur_attn_fp16 && (names[i].find(".attn.") != std::string::npos);
+                std::string g_names[5];
+                float* g_ys[5];
+                int gn = 0;
+                for (int j = i; j < lim && gn < 5; ++j) {
+                    if (done[j]) continue;
+                    const auto& tij = m.tinfo(names[j]);
+                    const bool j_fp16 = cur_attn_fp16 && (names[j].find(".attn.") != std::string::npos);
+                    if (tij.fmt == tii.fmt && (int)tij.cols() == (int)tii.cols() && j_fp16 == i_fp16) {
+                        g_names[gn] = names[j];
+                        g_ys[gn]    = Ys[j];
+                        done[j]     = true;
+                        ++gn;
+                    }
+                }
+                if (gn >= 2 && gn < count) {
+                    linear_multi(g_names, g_ys, gn, X, M, exact_fp32_x);
+                } else {
+                    for (int g = 0; g < gn; ++g) linear(g_names[g], X, g_ys[g], M, 0, false, exact_fp32_x);
+                }
+            }
+            for (int i = lim; i < count; ++i) linear(names[i], X, Ys[i], M, 0, i > 0, exact_fp32_x);
             return;
         }
         for (int i = 0; i < count; ++i) linear(names[i], X, Ys[i], M, 0, i > 0, exact_fp32_x);
@@ -3471,20 +3518,19 @@ struct InkCudaRunner {
         prof_mark_end(0); prof_mark_start();
         const bool share_qkv = (in_q == in_k && in_q == in_v);
         if (M <= 16 && share_qkv) {
-            const std::string names[5] = {
+            const std::string names[6] = {
                 p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight",
-                p + ".attn.wk_dv.weight", p + ".attn.wv_dv.weight"
+                p + ".attn.wk_dv.weight", p + ".attn.wv_dv.weight", p + ".attn.attn_sink_proj.weight"
             };
-            float* ys[5] = { d_q, d_r, d_gate_attn, d_k_raw, d_v_raw };
-            linear_multi(names, ys, 5, in_q, M, exact_x);
-            linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
+            float* ys[6] = { d_q, d_r, d_gate_attn, d_k_raw, d_v_raw, d_sinks };
+            linear_multi(names, ys, 6, in_q, M, exact_x);
         } else if (M <= 16) {
-            const std::string names[3] = {
-                p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight"
+            const std::string names[4] = {
+                p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight",
+                p + ".attn.attn_sink_proj.weight"
             };
-            float* ys[3] = { d_q, d_r, d_gate_attn };
-            linear_multi(names, ys, 3, in_q, M, exact_x);
-            linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
+            float* ys[4] = { d_q, d_r, d_gate_attn, d_sinks };
+            linear_multi(names, ys, 4, in_q, M, exact_x);
             linear(p + ".attn.wk_dv.weight", in_k, d_k_raw, M, 0, false, exact_x);
             linear(p + ".attn.wv_dv.weight", in_v, d_v_raw, M, 0, false, exact_x);
         } else {
