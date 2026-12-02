@@ -19823,7 +19823,21 @@ int main(int argc, char** argv) {
                 }
                 if (!swapped_parked) err.clear();
             }
-            if (borrow && !keep_branch && park_worth) {
+            auto live_held_in_slot = [&]() -> bool {
+                static const bool on = [] {
+                    const char* v = std::getenv("STRATA_SKIP_DUP_SLOT_PARK");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (!on || bs.empty() || !live_ok || live.empty() || !live_imgs.empty()) return false;
+                for (const BSlot& s : bs) {
+                    if ((s.active || s.cached) && !s.img && s.cvec == cvec_cached &&
+                        s.ids.size() >= live.size() &&
+                        std::equal(live.begin(), live.end(), s.ids.begin()))
+                        return true;
+                }
+                return false;
+            };
+            if (borrow && !keep_branch && park_worth && !live_held_in_slot()) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
                 const bool blocked = conversations.guard_blocked();
@@ -19846,7 +19860,7 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
-                       !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
+                       !swapped_parked && !live_held_in_slot() && !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
