@@ -5396,9 +5396,10 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
-        if self.inkling:                               # Inkling-2-Mini: skip hidden <|content_thinking|> at the prompt boundary (#6612, #6620, #6627)
-            rendered = self.template.render(inkling_dialect.prepare_messages(messages), tools=tools, **inkling_dialect.template_kwargs(kwargs))
-            return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools))
+        if self.inkling:                               # Inkling-2-Mini: honor thinking on/off & effort (#6612, #6620, #6627)
+            tk = inkling_dialect.template_kwargs(kwargs)
+            rendered = self.template.render(inkling_dialect.prepare_messages(messages), tools=tools, **tk)
+            return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools), thinking=bool(tk.get("enable_thinking")))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -5847,9 +5848,8 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
-        # Inkling-2-Mini has no thinking mode: never apply Qwen reasoning budget/hold caps from shared-profiles (e.g. strata_4096)!
-        budget = None if self.inkling else (self.reasoning_budget(sampling) if thinking else None)
-        if thinking and not self.inkling and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
+        budget = self.reasoning_budget(sampling) if thinking else None
+        if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
             # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave
@@ -6219,7 +6219,8 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            close_text = inkling_dialect.INKLING_REASONING_CLOSE if self.inkling else REASONING_CLOSE
+                            extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -6294,7 +6295,8 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            wrap_text = inkling_dialect.wrap_up_text(has_tools=bool(tools)) if self.inkling else REASONING_WRAP_UP
+                            text = wrap_text + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None

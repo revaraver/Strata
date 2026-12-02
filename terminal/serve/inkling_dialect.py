@@ -281,24 +281,66 @@ def translate(text: str) -> str:
     return InklingDialect().feed(text, final=True)
 
 
-# ---- thinking mode: Inkling-2-Mini has NO thinking mode (default is off / "none", and that's it) ----
-DEFAULT_EFFORT = "none"
+# ---- thinking mode: Inkling-2-Mini natively supports effort_map in chat_template.jinja ----
+DEFAULT_EFFORT = "high"
 EFFORT = {
     "none": "none", "off": "none", "no_think": "none", "disabled": "none", "false": "none", "0": "none", "0.0": "none",
+    "minimal": "minimal", "0.1": "minimal",
+    "low": "low", "0.2": "low",
+    "medium": "medium", "med": "medium", "0.7": "medium",
+    "high": "high", "auto": "high", "on": "high", "true": "high", "0.9": "high",
+    "xhigh": "xhigh", "max": "max", "0.99": "max",
 }
+
+INKLING_REASONING_CLOSE = END_MSG
+
+
+def wrap_up_text(*, has_tools: bool = False) -> str:
+    """Close Inkling-2-Mini's `<|content_thinking|>` channel cleanly when `reasoning_budget_tokens` is reached."""
+    close = f"\n\nI have thought about this long enough; time to give my answer.{END_MSG}"
+    return close if has_tools else f"{close}{MSG_MODEL}{CONTENT_TEXT}"
 
 
 def normalize_effort(value=None) -> str:
-    """Inkling-2-Mini has no thinking mode: always normalizes to `"none"` (`Thinking effort level: 0`)."""
-    return DEFAULT_EFFORT
+    """Normalize reasoning_effort to Inkling-2-Mini's native chat_template.jinja effort_map."""
+    if value is None or value == "":
+        return DEFAULT_EFFORT
+    if value is False:
+        return "none"
+    if value is True:
+        return DEFAULT_EFFORT
+    key = str(value).strip().lower()
+    if key in EFFORT:
+        return EFFORT[key]
+    try:
+        num = float(key)
+        if num <= 0.0:
+            return "none"
+        if num <= 0.15:
+            return "minimal"
+        if num <= 0.45:
+            return "low"
+        if num <= 0.8:
+            return "medium"
+        if num <= 0.95:
+            return "high"
+        return "max"
+    except ValueError:
+        return DEFAULT_EFFORT
 
 
 def template_kwargs(kwargs: dict) -> dict:
-    """Normalize kwargs for Inkling-2-Mini's chat_template.jinja: always enforces thinking off (`reasoning_effort="none"`)."""
+    """Normalize kwargs for Inkling-2-Mini's chat_template.jinja, honoring enable_thinking and reasoning_effort."""
     out = dict(kwargs)
     out.pop("thinking_mode", None)
-    out["enable_thinking"] = False
-    out["reasoning_effort"] = DEFAULT_EFFORT
+    if out.get("enable_thinking") is False:
+        eff = "none"
+    elif "reasoning_effort" in out and out["reasoning_effort"] not in (None, ""):
+        eff = normalize_effort(out["reasoning_effort"])
+    else:
+        eff = DEFAULT_EFFORT
+    out["enable_thinking"] = (eff != "none")
+    out["reasoning_effort"] = eff
     return out
 
 
@@ -333,20 +375,17 @@ def prepare_messages(messages: list[dict]) -> list[dict]:
     return out
 
 
-def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False) -> str:
-    """Append an explicit non-thinking turn opener to a rendered Inkling-2-Mini prompt (#6612, #6620, #6627).
+def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False, thinking: bool = False) -> str:
+    """Append an explicit turn opener to a rendered Inkling-2-Mini prompt.
 
-    Inkling-2-Mini's `chat_template.jinja` ends at `<|end_message|>` with no assistant opener, so even with
-    `Thinking effort level: 0` the model still generates `<|message_model|><|content_thinking|>...<|end_message|>`
-    (burning `max_tokens`, causing empty replies, and breaking multi-turn prefix reuse).
-    - Without tools: append `<|message_model|><|content_text|>` so generation starts directly in visible text
-      and matches the next turn's rendered assistant prefix verbatim.
-    - With tools: append an empty thinking turn `<|message_model|><|content_thinking|><|end_message|>` so the
-      model immediately selects either `<|message_model|><|content_text|>` or a tool invocation without wasting
-      tokens or looping inside hidden thinking.
-    Idempotent if the prompt already carries an opener or when a forced tool-call opener will be appended.
+    - When `thinking=True` (`reasoning_effort != "none"`): leave generation open so the model naturally enters
+      `<|message_model|><|content_thinking|>...<|end_message|>` and then transitions to `<|content_text|>` or tool calls.
+    - When `thinking=False` (`reasoning_effort == "none"`):
+      * Without tools: append `<|message_model|><|content_text|>` so generation starts directly in visible text.
+      * With tools: append `<|message_model|><|content_thinking|><|end_message|>` so the model immediately chooses
+        text or a tool invocation without wasting tokens inside hidden thinking.
     """
-    if not prompt or forced:
+    if not prompt or forced or thinking:
         return prompt
     empty_think = f"{MSG_MODEL}{CONTENT_THINK}{END_MSG}"
     if prompt.endswith((CONTENT_TEXT, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, empty_think)):

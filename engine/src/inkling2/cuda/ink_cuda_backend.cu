@@ -198,8 +198,10 @@ public:
             return false;
         }
         has_q8_planar_ = false;
+        has_q4k_planar_ = false;
         for (int il = 0; il < model_.man.c.n_phys; ++il) {
-            if (model_.moe_info[il].has_q8_planar) { has_q8_planar_ = true; break; }
+            if (model_.moe_info[il].has_q8_gu)      has_q8_planar_  = true;
+            if (model_.moe_info[il].has_q4k_planar) has_q4k_planar_ = true;
         }
         dspark_cal_ = 1.0f;
 
@@ -1267,7 +1269,7 @@ public:
         if (cap <= 0) return 0;
         // Sparse-MoE Bayes-Optimal Adaptive Draft Length (128 experts, Top-8):
         // Includes k=0 (skip draft!) and calibrates MoE bandwidth ratio for Q8_0 vs 4-bit SF4!
-        const double moe_ratio = has_q8_planar_ ? 7.5 : 4.2;
+        const double moe_ratio = has_q4k_planar_ ? 5.2 : (has_q8_planar_ ? 7.5 : 4.2);
         const double cal = std::max(0.20, std::min(1.15, (double)dspark_cal_));
         double best_rate = 1.0 / (1.0 + moe_ratio * (1.0 / 16.0));
         int best_nd = 0;
@@ -1300,8 +1302,8 @@ public:
 
         // 1. True W=4 Multi-Branch Sparse-MoE Bayes-Optimal Adaptive Beam Tree (with M=1 early-exit & online agreement calibration!)
         strata::ink::InkTreeSpec tr{};
-        const float moe_ratio = has_q8_planar_ ? 7.5f : 4.2f;
-        const int max_nodes = std::min(has_q8_planar_ ? 8 : 12, runner_->tree_cap);
+        const float moe_ratio = has_q4k_planar_ ? 5.2f : (has_q8_planar_ ? 7.5f : 4.2f);
+        const int max_nodes = std::min((has_q8_planar_ || has_q4k_planar_) ? 10 : 12, runner_->tree_cap);
         float exp_acc = 0.0f;
         dspark_->draft_beam_tree(anchor_tok, anchor_pos, /*beam_w=*/4, max_nodes, tr, moe_ratio, dspark_cal_, &exp_acc);
 
@@ -1464,6 +1466,7 @@ private:
 
     bool initialized_ = false;
     bool has_q8_planar_ = false;
+    bool has_q4k_planar_ = false;
     float dspark_cal_ = 1.0f;
     bool prof_mode_ = false;
     int prof_steps_ = 0;

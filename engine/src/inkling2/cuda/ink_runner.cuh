@@ -973,9 +973,10 @@ struct InkCudaModel {
         const size_t sf4_dn_off_const = 16u + (size_t)(2 * F) * (D / 2) + (size_t)(2 * F) * (D / 16);
         const size_t sf4_body_const   = sf4_dn_off_const + (size_t)D * (F / 2) + (size_t)D * (F / 16);
 
-        // Estimate expert bytes & check which GGUF_RAW experts need SF4 repack (exotic 1-2 bit quants)
+        // Estimate expert bytes & check which GGUF_RAW experts need SF4 repack or use lossless Q8_0/Q4_K Planar fast path!
         std::vector<uint8_t> need_sf4_repack(n_total, 0);
         std::vector<uint8_t> use_q8_planar(n_total, 0);
+        std::vector<uint8_t> use_q4k_planar(n_total, 0);
         std::vector<size_t> eff_bytes(n_total, 0);
         for (int di = 0; di < n_total; ++di) {
             const auto& e = dir[di];
@@ -984,26 +985,31 @@ struct InkCudaModel {
                     const int il = di / man.c.n_experts;
                     bool gpu_ok = false;
                     bool is_q8 = false;
+                    bool is_q4k = false;
                     if (mf.gguf_adapter && il < (int)mf.gguf_adapter->layers.size()) {
                         const auto& lm = mf.gguf_adapter->layers[il];
                         gpu_ok = ink_gguf_has_gpu_kernel(lm.gu_type) && ink_gguf_has_gpu_kernel(lm.dn_type);
-                        is_q8 = (!lm.is_nvfp4_to_sf4 && lm.gu_type == 8 && lm.dn_type == 8 && D == kInkHidden && F == kInkInter);
+                        is_q8  = (!lm.is_nvfp4_to_sf4 && lm.gu_type == 8  && lm.dn_type == 8 && D == kInkHidden && F == kInkInter);
+                        is_q4k = (!lm.is_nvfp4_to_sf4 && lm.gu_type == 12 && (lm.dn_type == 8 || lm.dn_type == 6) && D == kInkHidden && F == kInkInter);
                     } else {
                         std::vector<uint8_t> tmp;
                         if (!mf.read_expert_body(di, tmp, err)) return false;
                         InkGgufExpertHeader gh{};
                         std::memcpy(&gh, tmp.data(), sizeof(gh));
                         gpu_ok = ink_gguf_has_gpu_kernel(gh.gu_type) && ink_gguf_has_gpu_kernel(gh.dn_type);
-                        is_q8 = (gh.gu_type == 8 && gh.dn_type == 8 && D == kInkHidden && F == kInkInter);
+                        is_q8  = (gh.gu_type == 8  && gh.dn_type == 8 && D == kInkHidden && F == kInkInter);
+                        is_q4k = (gh.gu_type == 12 && (gh.dn_type == 8 || gh.dn_type == 6) && D == kInkHidden && F == kInkInter);
                     }
                     for (int ee = 0; ee < man.c.n_experts && (di + ee) < n_total; ++ee) {
                         need_sf4_repack[di + ee] = gpu_ok ? 0 : 1;
-                        use_q8_planar[di + ee]   = is_q8 ? 1 : 0;
+                        use_q8_planar[di + ee]   = is_q8  ? 1 : 0;
+                        use_q4k_planar[di + ee]  = is_q4k ? 1 : 0;
                     }
                 }
             }
             eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const
-                          : (use_q8_planar[di] ? (size_t)kQ8PlBodyBytes : (size_t)e.body_bytes);
+                          : (use_q8_planar[di]  ? (size_t)kQ8PlBodyBytes
+                          : (use_q4k_planar[di] ? (size_t)kQ4kPlBodyBytes : (size_t)e.body_bytes));
         }
 
         // If Layer-Split is active, partition 24 physical layers across stages & upload compact per-stage trunks!
@@ -1359,7 +1365,8 @@ struct InkCudaModel {
             if (gu_code == FMT_SF4)                mi.has_sf4       = true;
             else if (gu_code == FMT_MX8)           mi.has_mx8       = true;
             else if (gu_code == FMT_GGUF_RAW)      mi.has_gguf      = true;
-            else if (gu_code == FMT_Q8_0_PLANAR)   mi.has_q8_planar = true;
+            else if (gu_code == FMT_Q8_0_PLANAR) { mi.has_q8_planar = true; mi.has_q8_gu = true; }
+            else if (gu_code == FMT_Q4K_PLANAR)    mi.has_q4k_planar = true;
             else {
                 mi.has_sk = true;
                 if (gu_code < 32) mi.sk_gu_mask |= (1u << gu_code);
@@ -1379,11 +1386,11 @@ struct InkCudaModel {
 
         if (fast_gguf_gpu0) {
             const int E = man.c.n_experts;
-            // Check if all layers are Q8_0 Planar with valid file offsets -> Zero-Page-Fault sequential ReadFile + GPU Repack!
+            // Check if all layers are Q8_0 or Q4_K Planar with valid file offsets -> Zero-Page-Fault sequential ReadFile + GPU Repack!
             bool all_q8pl_file = true;
             for (int il = 0; il < man.c.n_phys; ++il) {
                 const auto& lm = mf.gguf_adapter->layers[il];
-                if (!use_q8_planar[il * E] || lm.gu_file.empty() || lm.dn_file.empty() || (!lm.is_fused_gu && lm.up_file.empty())) {
+                if ((!use_q8_planar[il * E] && !use_q4k_planar[il * E]) || lm.gu_file.empty() || lm.dn_file.empty() || (!lm.is_fused_gu && lm.up_file.empty())) {
                     all_q8pl_file = false;
                     break;
                 }
@@ -1505,6 +1512,9 @@ struct InkCudaModel {
                     bool ev_used[2] = {false, false};
                     for (int il = 0; il < man.c.n_phys; ++il) {
                         const auto& lm = mf.gguf_adapter->layers[il];
+                        const bool is_q4k = (use_q4k_planar[il * E] != 0);
+                        const size_t b_stride = is_q4k ? (size_t)kQ4kPlBodyBytes : (size_t)kQ8PlBodyBytes;
+                        const uint32_t d_off  = is_q4k ? kQ4kPlDnOff : kQ8PlDnOff;
                         // Upload layer's 3x128 scale floats once
                         INK_CK(cudaMemcpyAsync(d_sc_buf + 0 * E, lm.gate_scale.data(), (size_t)E * 4, cudaMemcpyHostToDevice, up_st));
                         INK_CK(cudaMemcpyAsync(d_sc_buf + 1 * E, lm.up_scale.data(),   (size_t)E * 4, cudaMemcpyHostToDevice, up_st));
@@ -1524,9 +1534,26 @@ struct InkCudaModel {
                                 INK_CK(cudaEventRecord(ev_dma[buf_idx], up_st));
                                 ev_used[buf_idx] = true;
                                 const size_t base_gpu_off = dst_off[il * E + r0];
-                                k_ink_repack_q8_0_part<<<dim3(rows, n_e), 256, 0, up_st>>>(
-                                    d_raw_stage, d_sec4, base_gpu_off, stride, part, n_e,
-                                    d_sc_buf + 0 * E + r0, d_sc_buf + 1 * E + r0, d_sc_buf + 2 * E + r0);
+                                if (part == 2) {
+                                    if (lm.dn_type == 6) {
+                                        k_ink_repack_q5_0_dn<<<dim3(rows, n_e), 256, 0, up_st>>>(
+                                            d_raw_stage, d_sec4, base_gpu_off, stride, n_e, b_stride, d_off);
+                                    } else {
+                                        k_ink_repack_q8_0_part<<<dim3(rows, n_e), 256, 0, up_st>>>(
+                                            d_raw_stage, d_sec4, base_gpu_off, stride, part, n_e,
+                                            d_sc_buf + 0 * E + r0, d_sc_buf + 1 * E + r0, d_sc_buf + 2 * E + r0,
+                                            b_stride, d_off);
+                                    }
+                                } else if (is_q4k) {
+                                    k_ink_repack_q4_k_gu<<<dim3(rows, n_e), 256, 0, up_st>>>(
+                                        d_raw_stage, d_sec4, base_gpu_off, stride, part, n_e,
+                                        d_sc_buf + 0 * E + r0, d_sc_buf + 1 * E + r0, d_sc_buf + 2 * E + r0);
+                                } else {
+                                    k_ink_repack_q8_0_part<<<dim3(rows, n_e), 256, 0, up_st>>>(
+                                        d_raw_stage, d_sec4, base_gpu_off, stride, part, n_e,
+                                        d_sc_buf + 0 * E + r0, d_sc_buf + 1 * E + r0, d_sc_buf + 2 * E + r0,
+                                        b_stride, d_off);
+                                }
                                 buf_idx ^= 1;
                             }
                         };
@@ -1545,18 +1572,18 @@ struct InkCudaModel {
                             const int key = il * E + e_ent.expert_id;
                             InkExpertDev d0{}, d1{};
                             d0.body_off = dst_off[di];
-                            d0.dn_off   = kQ8PlDnOff;
-                            d0.gu_code  = (uint8_t)FMT_Q8_0_PLANAR;
+                            d0.dn_off   = d_off;
+                            d0.gu_code  = is_q4k ? (uint8_t)FMT_Q4K_PLANAR : (uint8_t)FMT_Q8_0_PLANAR;
                             d0.dn_code  = (uint8_t)FMT_Q8_0_PLANAR;
                             d0.tier     = 0;
-                            d1.body_off = 0; d1.dn_off = kQ8PlDnOff; d1.gu_code = d0.gu_code; d1.dn_code = d0.dn_code; d1.tier = 3;
+                            d1.body_off = 0; d1.dn_off = d_off; d1.gu_code = d0.gu_code; d1.dn_code = d0.dn_code; d1.tier = 3;
                             mark_info_fn(moe_info[il], d0.gu_code, d0.dn_code);
                             h_exp0[key] = d0;
                             h_exp1[key] = d1;
                         }
                     }
                     INK_CK(cudaStreamSynchronize(up_st));
-                    std::fprintf(stderr, "[InkCUDA] Q8Planar fast loader: read=%.2fs copy=%.2fs dma_wait=%.2fs\n",
+                    std::fprintf(stderr, "[InkCUDA] Planar fast loader (Q8/Q4K): read=%.2fs copy=%.2fs dma_wait=%.2fs\n",
                                  t_read_acc, t_copy_acc, t_wait_acc);
                     for (auto& kv : fhandles) {
                         for (void* h : kv.second) {

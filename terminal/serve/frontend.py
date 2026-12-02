@@ -3077,6 +3077,10 @@ class InklingOutputParser(JsonOutputParser):
         from serve import inkling_dialect
         self._dialect = inkling_dialect.InklingDialect()
 
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._dialect.buf
+
     def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
         out: list[Event] = []
         for kind, chunk in chunks:
@@ -3084,6 +3088,10 @@ class InklingOutputParser(JsonOutputParser):
                 out.append(Event("reasoning", chunk))
             elif chunk:
                 out.extend(super().feed(chunk))
+        if self._dialect.state == "think":
+            self.state = "reasoning"
+        elif self.state == "reasoning":
+            self.state = "content"
         return out
 
     def feed(self, delta: str) -> list[Event]:

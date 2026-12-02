@@ -179,6 +179,7 @@ enum InkFmt : int {
     FMT_MX8   = 16,
     FMT_GGUF_RAW = 20,
     FMT_Q8_0_PLANAR = 21,
+    FMT_Q4K_PLANAR  = 22,
     FMT_Q8ROW = 100,
     FMT_F32   = 101,
     FMT_BF16  = 102,
