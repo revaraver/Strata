@@ -11828,7 +11828,7 @@ int main(int argc, char** argv) {
         strata::prefill::share_rules::split_share_env_of(std::getenv("STRATA_SPLIT_CPU_SHARE")),
         serve_share_cuda_build);
     if (o.serve) {
-        if (stages.empty() && !multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
+        if (stages.empty() && !multi_gpu && (o.batch <= 0 || share_batch_env))   // STRATA_SWITCH_POINT: before any bytes_needed
             strata::prefill::Prefill::set_card_expert_share(
                 (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert),
                 xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0,
@@ -16858,16 +16858,23 @@ int main(int argc, char** argv) {
             } else
             if (batch_mtp) {
                 // Admission first builds the solo draft KV; copy it into the slot before drafting.  Both drafters' K/V
-                // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
-                // kernel launch there.
+                // are on the drafter's device (the last stage's GPU with a layer split): when slot_copy_direct is on,
+                // copy device-to-device directly without bouncing through host RAM.
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
-                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
-                                                           draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e)) return false;
+                if (slot_copy_direct) {
+                    if (!strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, e, false) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
+                                                               draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
             return true;
@@ -16944,13 +16951,20 @@ int main(int argc, char** argv) {
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
-                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e)) return false;
+                if (slot_copy_direct) {
+                    if (!strata::core::conversation_kv_copy(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
+                                                            draft_geometry, upto, false, e, false) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 mtp.set_prompt_len(upto);
             }
             return true;
@@ -20730,16 +20744,23 @@ int main(int argc, char** argv) {
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
 
-            // STRATA_PREFILL_CPU_SHARE_BATCH: the read takes the CPU share only with no slot decoding (their windows use the pool)
+            // STRATA_PREFILL_CPU_SHARE_BATCH: the read takes the CPU share only with no slot decoding unless
+            // STRATA_PREFILL_CPU_SHARE_BATCH_ALWAYS=1 (safe because read_part runs synchronously while batch decode pauses between chunks)
             auto share_gate = [&]() {
                 int busy = 0;
                 for (const auto& x : bs) busy += x.active ? 1 : 0;
-                strata::prefill::Prefill::set_share_blocked(busy > 0);
+                static const bool always = [] {
+                    const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH_ALWAYS");
+                    return v != nullptr && v[0] == '1';
+                }();
+                const bool block_share = !always && (busy > 0);
+                strata::prefill::Prefill::set_share_blocked(block_share);
                 static int said = 0;
                 static const bool on = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH"); return v != nullptr && v[0] == '1'; }();
                 if (on && said < 4) {
                     ++said;
-                    std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
+                    std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding%s)\n",
+                                 block_share ? "off" : "on", busy, always ? ", forced always" : "");
                 }
             };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
