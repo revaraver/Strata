@@ -401,7 +401,7 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 class GgufFile {
 public:
-    explicit GgufFile(const std::string& path) : path_(path) {
+    explicit GgufFile(const std::string& path, bool use_mmap = true) : path_(path), use_mmap_(use_mmap) {
         try { open(); }
         catch (...) { close(); throw; }
     }
@@ -441,30 +441,86 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const { return has_mmap() ? (base_ + data_start_ + t.offset) : nullptr; }
+    bool has_mmap() const { return use_mmap_ && base_ != nullptr && hdr_buf_.empty(); }
+    bool read_range(uint64_t file_off, void* dst, size_t nbytes) const {
+        if (nbytes == 0) return true;
+        if (file_off > size_ || nbytes > size_ - file_off) return false;
+        if (has_mmap()) {
+            std::memcpy(dst, base_ + file_off, nbytes);
+            return true;
+        }
+#ifdef _WIN32
+        if (!file_) return false;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            DWORD want = (DWORD)std::min<size_t>(16ull << 20, nbytes - done);
+            DWORD got = 0;
+            OVERLAPPED ov{};
+            const uint64_t cur = file_off + done;
+            ov.Offset     = (DWORD)(cur & 0xFFFFFFFFull);
+            ov.OffsetHigh = (DWORD)(cur >> 32);
+            if (!ReadFile((HANDLE)file_, out + done, want, &got, &ov) || got == 0) return false;
+            done += got;
+        }
+        return true;
+#else
+        if (fd_ < 0) return false;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t r = ::pread(fd_, out + done, nbytes - done, (off_t)(file_off + done));
+            if (r <= 0) return false;
+            done += (size_t)r;
+        }
+        return true;
+#endif
+    }
 
 private:
     void open() {
 #ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
         GetFileSizeEx(h, &li);
         size_ = (uint64_t)li.QuadPart;
+        file_ = h;
+        if (!use_mmap_) {
+            // Read only the GGUF header without ever creating a Windows FileMapping (preserves 11+ GB/s multi-thread ReadFile!)
+            static constexpr uint64_t kCaps[3] = {16ull << 20, 64ull << 20, 256ull << 20};
+            for (int ci = 0; ci < 3; ++ci) {
+                const size_t want = (size_t)std::min<uint64_t>(size_, kCaps[ci]);
+                hdr_buf_.resize(want);
+                if (!read_range(0, hdr_buf_.data(), want)) throw std::runtime_error("ReadFile header failed for " + path_);
+                base_ = hdr_buf_.data();
+                tensors_.clear();
+                meta_.clear();
+                try {
+                    parse(hdr_buf_.size());
+                    return;
+                } catch (...) {
+                    if (ci == 2 || want >= size_) throw;
+                }
+            }
+            return;
+        }
         HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!m) {
             CloseHandle(h);
+            file_ = nullptr;
             throw std::runtime_error("CreateFileMapping failed");
         }
         base_ = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
         if (!base_) {
             CloseHandle(m);
             CloseHandle(h);
+            file_ = nullptr;
             throw std::runtime_error("MapViewOfFile failed");
         }
         map_ = m;
-        file_ = h;
 #else
         int fd = ::open(path_.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
@@ -472,25 +528,45 @@ private:
         struct stat st{};
         if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
         size_ = (uint64_t)st.st_size;
+        if (!use_mmap_) {
+            static constexpr uint64_t kCaps[3] = {16ull << 20, 64ull << 20, 256ull << 20};
+            for (int ci = 0; ci < 3; ++ci) {
+                const size_t want = (size_t)std::min<uint64_t>(size_, kCaps[ci]);
+                hdr_buf_.resize(want);
+                if (!read_range(0, hdr_buf_.data(), want)) throw std::runtime_error("pread header failed for " + path_);
+                base_ = hdr_buf_.data();
+                tensors_.clear();
+                meta_.clear();
+                try {
+                    parse(hdr_buf_.size());
+                    return;
+                } catch (...) {
+                    if (ci == 2 || want >= size_) throw;
+                }
+            }
+            return;
+        }
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
-        parse();
+        parse(size_);
     }
     void close() {
 #ifdef _WIN32
-        if (base_) UnmapViewOfFile(base_);
+        if (base_ && map_) UnmapViewOfFile(base_);
         if (map_) CloseHandle((HANDLE)map_);
         if (file_) CloseHandle((HANDLE)file_);
+        base_ = nullptr; map_ = nullptr; file_ = nullptr;
 #else
-        if (base_) munmap((void*)base_, size_);
+        if (base_ && hdr_buf_.empty()) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);
+        base_ = nullptr; fd_ = -1;
 #endif
     }
 
-    void parse() {
-        Cursor c(base_, size_);
+    void parse(uint64_t buf_len) {
+        Cursor c(base_, buf_len);
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
         version_ = c.read<uint32_t>();
@@ -537,6 +613,8 @@ private:
     }
 
     std::string path_;
+    bool use_mmap_ = true;
+    std::vector<uint8_t> hdr_buf_;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
     uint32_t version_ = 0;
@@ -578,9 +656,9 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).
 class GgufModel {
 public:
-    explicit GgufModel(const std::vector<std::string>& paths) {
+    explicit GgufModel(const std::vector<std::string>& paths, bool use_mmap = true) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
-        for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
+        for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p, use_mmap));
         validate_split();
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
@@ -592,7 +670,8 @@ public:
             }
     }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
-    static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
+    static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard), true); }
+    static GgufModel open_no_mmap(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard), false); }
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }

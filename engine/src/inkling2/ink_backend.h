@@ -79,6 +79,32 @@ public:
         return false;
     }
 
+    // Multi-conversation RAM park cache + direct GPU-to-GPU idle slot migration!
+    // Allows >=4 concurrent sessions on P=3 slots AND solo GEN <-> BGEN slot switching with near-zero KV re-prefill!
+    virtual bool copy_slot_state(int src_slot, int dst_slot, int seq_len, bool from_prompt_ckpt = false) {
+        (void)src_slot; (void)dst_slot; (void)seq_len; (void)from_prompt_ckpt;
+        return false;
+    }
+    virtual bool park_slot_state(
+        int slot,
+        const std::vector<int32_t>& full_prefix,
+        const std::vector<int32_t>& ckpt_prefix) {
+        (void)slot; (void)full_prefix; (void)ckpt_prefix;
+        return false;
+    }
+    virtual int peek_best_parked(const std::vector<int32_t>& prompt_ids) const {
+        (void)prompt_ids;
+        return 0;
+    }
+    virtual int restore_best_parked(
+        int dst_slot,
+        const std::vector<int32_t>& prompt_ids,
+        int min_beat_len,
+        std::vector<int32_t>& out_prefix) {
+        (void)dst_slot; (void)prompt_ids; (void)min_beat_len; (void)out_prefix;
+        return 0;
+    }
+
     // Returns true when the on-device DSpark drafter is initialized and ready to serve drafts (#6633).
     virtual bool dspark_ready() const { return false; }
 

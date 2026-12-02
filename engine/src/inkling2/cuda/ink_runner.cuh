@@ -625,7 +625,7 @@ struct InkCudaModel {
 
         // 4. Build exact 2-stage Cauchy-Schwarz screening index for BF16 or S6_K unembed (SQ-20, SQ-15, SQ-10)!
         const auto& ui = man.get("model.llm.unembed.weight");
-        if (build_screen && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K)) {
+        if (build_screen && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K || ui.fmt == FMT_Q8_0_PLANAR)) {
             INK_CK(ink_cuda_mem_info(&vfree, &vtot));
             if (vfree > (2048ull << 20)) {
                 unembed_screen.V = man.c.vocab_unpadded;
@@ -635,6 +635,10 @@ struct InkCudaModel {
                 if (ui.fmt == FMT_BF16) {
                     k_ink_build_unembed_screen_bf16<<<(unembed_screen.V + 7) / 8, 256>>>(
                         reinterpret_cast<const uint16_t*>(d_trunk + ui.off),
+                        unembed_screen.q8, unembed_screen.sc, unembed_screen.eps, unembed_screen.V);
+                } else if (ui.fmt == FMT_Q8_0_PLANAR) {
+                    k_ink_build_unembed_screen_q8_0_planar<<<(unembed_screen.V + 7) / 8, 256>>>(
+                        d_trunk + ui.off, (int)ui.rows(),
                         unembed_screen.q8, unembed_screen.sc, unembed_screen.eps, unembed_screen.V);
                 } else {
                     k_ink_build_unembed_screen_s6k<<<(unembed_screen.V + 7) / 8, 256>>>(
@@ -971,22 +975,35 @@ struct InkCudaModel {
 
         // Estimate expert bytes & check which GGUF_RAW experts need SF4 repack (exotic 1-2 bit quants)
         std::vector<uint8_t> need_sf4_repack(n_total, 0);
+        std::vector<uint8_t> use_q8_planar(n_total, 0);
         std::vector<size_t> eff_bytes(n_total, 0);
         for (int di = 0; di < n_total; ++di) {
             const auto& e = dir[di];
             if (e.gu_code_id == FMT_GGUF_RAW) {
-                std::vector<uint8_t> tmp;
                 if (di % man.c.n_experts == 0) {
-                    if (!mf.read_expert_body(di, tmp, err)) return false;
-                    InkGgufExpertHeader gh{};
-                    std::memcpy(&gh, tmp.data(), sizeof(gh));
-                    const bool gpu_ok = ink_gguf_has_gpu_kernel(gh.gu_type) && ink_gguf_has_gpu_kernel(gh.dn_type);
+                    const int il = di / man.c.n_experts;
+                    bool gpu_ok = false;
+                    bool is_q8 = false;
+                    if (mf.gguf_adapter && il < (int)mf.gguf_adapter->layers.size()) {
+                        const auto& lm = mf.gguf_adapter->layers[il];
+                        gpu_ok = ink_gguf_has_gpu_kernel(lm.gu_type) && ink_gguf_has_gpu_kernel(lm.dn_type);
+                        is_q8 = (!lm.is_nvfp4_to_sf4 && lm.gu_type == 8 && lm.dn_type == 8 && D == kInkHidden && F == kInkInter);
+                    } else {
+                        std::vector<uint8_t> tmp;
+                        if (!mf.read_expert_body(di, tmp, err)) return false;
+                        InkGgufExpertHeader gh{};
+                        std::memcpy(&gh, tmp.data(), sizeof(gh));
+                        gpu_ok = ink_gguf_has_gpu_kernel(gh.gu_type) && ink_gguf_has_gpu_kernel(gh.dn_type);
+                        is_q8 = (gh.gu_type == 8 && gh.dn_type == 8 && D == kInkHidden && F == kInkInter);
+                    }
                     for (int ee = 0; ee < man.c.n_experts && (di + ee) < n_total; ++ee) {
                         need_sf4_repack[di + ee] = gpu_ok ? 0 : 1;
+                        use_q8_planar[di + ee]   = is_q8 ? 1 : 0;
                     }
                 }
             }
-            eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const : (size_t)e.body_bytes;
+            eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const
+                          : (use_q8_planar[di] ? (size_t)kQ8PlBodyBytes : (size_t)e.body_bytes);
         }
 
         // If Layer-Split is active, partition 24 physical layers across stages & upload compact per-stage trunks!
@@ -1335,6 +1352,453 @@ struct InkCudaModel {
             layer_has_host[il] = false; layer_has_peer[il] = false;
         }
 
+        // Fast parallel double-buffered pinned GGUF loader + on-the-fly lossless Planar Q8_0 repack!
+        // Replaces single-threaded mmap random-seek + 3072x pageable cudaMemcpy (~450 MB/s, 55s)
+        // with Windows PrefetchVirtualMemory sequential QD=16+ + 16-thread repack + async PCIe 4.0 DMA (~5-10s cold, ~2-3s warm)!
+        auto mark_info_fn = [](InkLayerMoeInfo& mi, uint8_t gu_code, uint8_t dn_code) {
+            if (gu_code == FMT_SF4)                mi.has_sf4       = true;
+            else if (gu_code == FMT_MX8)           mi.has_mx8       = true;
+            else if (gu_code == FMT_GGUF_RAW)      mi.has_gguf      = true;
+            else if (gu_code == FMT_Q8_0_PLANAR)   mi.has_q8_planar = true;
+            else {
+                mi.has_sk = true;
+                if (gu_code < 32) mi.sk_gu_mask |= (1u << gu_code);
+            }
+            if (dn_code == FMT_Q8_0_PLANAR) {
+                mi.has_q8_planar = true;
+            } else if (dn_code != FMT_SF4 && dn_code != FMT_MX8 && dn_code != FMT_GGUF_RAW && dn_code < 32) {
+                mi.has_sk = true;
+                mi.sk_dn_mask |= (1u << dn_code);
+            }
+        };
+
+        bool any_sf4_repack_all = false;
+        for (int di = 0; di < n_total; ++di) if (need_sf4_repack[di]) { any_sf4_repack_all = true; break; }
+        const bool fast_gguf_gpu0 = (mf.gguf_adapter != nullptr) && !ls_active && !ep2_active &&
+                                    n_host_experts == 0 && !any_sf4_repack_all;
+
+        if (fast_gguf_gpu0) {
+            const int E = man.c.n_experts;
+            // Check if all layers are Q8_0 Planar with valid file offsets -> Zero-Page-Fault sequential ReadFile + GPU Repack!
+            bool all_q8pl_file = true;
+            for (int il = 0; il < man.c.n_phys; ++il) {
+                const auto& lm = mf.gguf_adapter->layers[il];
+                if (!use_q8_planar[il * E] || lm.gu_file.empty() || lm.dn_file.empty() || (!lm.is_fused_gu && lm.up_file.empty())) {
+                    all_q8pl_file = false;
+                    break;
+                }
+            }
+            if (all_q8pl_file) {
+                // Ultra-fast 8-thread OS-cached ReadFile into normal pageable RAM (avoids Windows WDDM cudaHostAlloc MDL lock!)
+                // + 8-thread memcpy -> pinned staging -> PCIe DMA -> GPU-side Q8_0->Planar scatter repack!
+                // Avoids FILE_FLAG_SEQUENTIAL_SCAN so Windows retains the model hot in RAM Standby Cache (~11+ GB/s on warm restarts)!
+                const int chunk_e = std::max(1, E / 4);  // 32 experts (~180.5 MB max per fused gate_up part)
+                size_t max_part_b = 0;
+                for (int il = 0; il < man.c.n_phys; ++il) {
+                    const auto& lm = mf.gguf_adapter->layers[il];
+                    max_part_b = std::max(max_part_b, (size_t)chunk_e * lm.gu_stride);
+                    if (!lm.is_fused_gu) max_part_b = std::max(max_part_b, (size_t)chunk_e * lm.up_stride);
+                    max_part_b = std::max(max_part_b, (size_t)chunk_e * lm.dn_stride);
+                }
+                uint8_t* h_pin[2] = {nullptr, nullptr};
+                uint8_t* d_raw_stage = nullptr;
+                float* d_sc_buf = nullptr;
+                bool alloc_ok = (cudaHostAlloc(&h_pin[0], max_part_b, cudaHostAllocDefault) == cudaSuccess) &&
+                                (cudaHostAlloc(&h_pin[1], max_part_b, cudaHostAllocDefault) == cudaSuccess) &&
+                                (cudaMalloc(&d_raw_stage, max_part_b) == cudaSuccess) &&
+                                (cudaMalloc(&d_sc_buf, (size_t)3 * E * sizeof(float)) == cudaSuccess);
+                if (alloc_ok) {
+                    std::vector<uint8_t> h_bounce(max_part_b);
+                    cudaStream_t up_st = nullptr;
+                    cudaEvent_t ev_dma[2] = {nullptr, nullptr};
+                    INK_CK(cudaSetDevice(primary_gpu));
+                    INK_CK(cudaStreamCreateWithFlags(&up_st, cudaStreamNonBlocking));
+                    INK_CK(cudaEventCreateWithFlags(&ev_dma[0], cudaEventDisableTiming));
+                    INK_CK(cudaEventCreateWithFlags(&ev_dma[1], cudaEventDisableTiming));
+
+                    constexpr int kReadThr = 8;
+                    std::unordered_map<std::string, std::array<void*, kReadThr>> fhandles;
+                    auto get_handles = [&](const std::string& fp) -> std::array<void*, kReadThr>& {
+                        auto it = fhandles.find(fp);
+                        if (it != fhandles.end()) return it->second;
+                        auto& arr = fhandles[fp];
+                        for (int t = 0; t < kReadThr; ++t) {
+#ifdef _WIN32
+                            HANDLE h = CreateFileA(fp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+                            arr[t] = (h == INVALID_HANDLE_VALUE) ? nullptr : (void*)h;
+#else
+                            FILE* f = std::fopen(fp.c_str(), "rb");
+                            arr[t] = (void*)f;
+#endif
+                        }
+                        return arr;
+                    };
+                    // Pre-open all 8 parallel ReadFile handles per GGUF shard, then UNMAP MapViewOfFile!
+                    // On Windows, an active MapViewOfFile serializes NTFS ReadFile behind the shared section lock (~1.6 GB/s);
+                    // closing the mmap view BEFORE ReadFile unlocks full ~11+ GB/s multi-threaded OS File Cache throughput!
+                    bool all_handles_ok = true;
+                    for (int il = 0; il < man.c.n_phys; ++il) {
+                        const auto& lm = mf.gguf_adapter->layers[il];
+                        auto check_fp = [&](const std::string& fp) {
+                            auto& arr = get_handles(fp);
+                            for (int t = 0; t < kReadThr; ++t) if (!arr[t]) all_handles_ok = false;
+                        };
+                        check_fp(lm.gu_file);
+                        if (!lm.is_fused_gu) check_fp(lm.up_file);
+                        check_fp(lm.dn_file);
+                    }
+                    if (all_handles_ok) {
+                        mf.gguf_adapter->model.reset();
+                    }
+
+                    double t_read_acc = 0.0, t_copy_acc = 0.0, t_wait_acc = 0.0;
+                    auto read_parallel = [&](const std::string& fp, uint64_t foff, uint8_t* pin_dst, size_t nbytes, const uint8_t* mmap_fb) {
+                        const double tr0 = now_s();
+                        auto& arr = get_handles(fp);
+                        bool h_ok = true;
+                        for (int t = 0; t < kReadThr; ++t) if (!arr[t]) { h_ok = false; break; }
+                        if (!h_ok) {
+                            std::memcpy(pin_dst, mmap_fb, nbytes);
+                            t_read_acc += now_s() - tr0;
+                            return;
+                        }
+                        uint8_t* tmp = h_bounce.data();
+                        std::thread th[kReadThr];
+                        for (int t = 0; t < kReadThr; ++t) {
+                            const size_t s0 = (nbytes * (size_t)t) / kReadThr;
+                            const size_t s1 = (nbytes * (size_t)(t + 1)) / kReadThr;
+                            th[t] = std::thread([h = arr[t], off = foff + s0, out = tmp + s0, len = s1 - s0]() {
+#ifdef _WIN32
+                                HANDLE fh = (HANDLE)h;
+                                LARGE_INTEGER li;
+                                li.QuadPart = (LONGLONG)off;
+                                SetFilePointerEx(fh, li, nullptr, FILE_BEGIN);
+                                size_t done = 0;
+                                while (done < len) {
+                                    DWORD want = (DWORD)std::min<size_t>(16ull << 20, len - done);
+                                    DWORD got = 0;
+                                    if (!ReadFile(fh, out + done, want, &got, nullptr) || got == 0) break;
+                                    done += got;
+                                }
+#else
+                                FILE* f = (FILE*)h;
+                                std::fseek(f, (long)off, SEEK_SET);
+                                (void)std::fread(out, 1, len, f);
+#endif
+                            });
+                        }
+                        for (int t = 0; t < kReadThr; ++t) th[t].join();
+                        const double tr1 = now_s();
+                        t_read_acc += tr1 - tr0;
+                        // Parallel memcpy bounce -> pinned staging (~30+ GB/s on multi-channel RAM)
+                        for (int t = 0; t < kReadThr; ++t) {
+                            const size_t s0 = (nbytes * (size_t)t) / kReadThr;
+                            const size_t s1 = (nbytes * (size_t)(t + 1)) / kReadThr;
+                            th[t] = std::thread([d = pin_dst + s0, s = tmp + s0, len = s1 - s0]() { std::memcpy(d, s, len); });
+                        }
+                        for (int t = 0; t < kReadThr; ++t) th[t].join();
+                        t_copy_acc += now_s() - tr1;
+                    };
+
+                    int buf_idx = 0;
+                    bool ev_used[2] = {false, false};
+                    for (int il = 0; il < man.c.n_phys; ++il) {
+                        const auto& lm = mf.gguf_adapter->layers[il];
+                        // Upload layer's 3x128 scale floats once
+                        INK_CK(cudaMemcpyAsync(d_sc_buf + 0 * E, lm.gate_scale.data(), (size_t)E * 4, cudaMemcpyHostToDevice, up_st));
+                        INK_CK(cudaMemcpyAsync(d_sc_buf + 1 * E, lm.up_scale.data(),   (size_t)E * 4, cudaMemcpyHostToDevice, up_st));
+                        INK_CK(cudaMemcpyAsync(d_sc_buf + 2 * E, lm.dn_scale.data(),   (size_t)E * 4, cudaMemcpyHostToDevice, up_st));
+
+                        auto upload_part = [&](const std::string& fp, uint64_t t_off, const uint8_t* mbase, size_t stride, int part, int rows) {
+                            for (int r0 = 0; r0 < E; r0 += chunk_e) {
+                                const int n_e = std::min(chunk_e, E - r0);
+                                const size_t nb = (size_t)n_e * stride;
+                                if (ev_used[buf_idx]) {
+                                    const double tw0 = now_s();
+                                    INK_CK(cudaEventSynchronize(ev_dma[buf_idx]));
+                                    t_wait_acc += now_s() - tw0;
+                                }
+                                read_parallel(fp, t_off + (uint64_t)r0 * stride, h_pin[buf_idx], nb, mbase + (size_t)r0 * stride);
+                                INK_CK(cudaMemcpyAsync(d_raw_stage, h_pin[buf_idx], nb, cudaMemcpyHostToDevice, up_st));
+                                INK_CK(cudaEventRecord(ev_dma[buf_idx], up_st));
+                                ev_used[buf_idx] = true;
+                                const size_t base_gpu_off = dst_off[il * E + r0];
+                                k_ink_repack_q8_0_part<<<dim3(rows, n_e), 256, 0, up_st>>>(
+                                    d_raw_stage, d_sec4, base_gpu_off, stride, part, n_e,
+                                    d_sc_buf + 0 * E + r0, d_sc_buf + 1 * E + r0, d_sc_buf + 2 * E + r0);
+                                buf_idx ^= 1;
+                            }
+                        };
+
+                        if (lm.is_fused_gu) {
+                            upload_part(lm.gu_file, lm.gu_file_off, lm.gu_base, lm.gu_stride, 3, 2 * kInkInter);
+                        } else {
+                            upload_part(lm.gu_file, lm.gu_file_off, lm.gu_base, lm.gu_stride, 0, kInkInter);
+                            upload_part(lm.up_file, lm.up_file_off, lm.up_base, lm.up_stride, 1, kInkInter);
+                        }
+                        upload_part(lm.dn_file, lm.dn_file_off, lm.dn_base, lm.dn_stride, 2, kInkHidden);
+
+                        for (int r = 0; r < E; ++r) {
+                            const int di = il * E + r;
+                            const auto& e_ent = dir[di];
+                            const int key = il * E + e_ent.expert_id;
+                            InkExpertDev d0{}, d1{};
+                            d0.body_off = dst_off[di];
+                            d0.dn_off   = kQ8PlDnOff;
+                            d0.gu_code  = (uint8_t)FMT_Q8_0_PLANAR;
+                            d0.dn_code  = (uint8_t)FMT_Q8_0_PLANAR;
+                            d0.tier     = 0;
+                            d1.body_off = 0; d1.dn_off = kQ8PlDnOff; d1.gu_code = d0.gu_code; d1.dn_code = d0.dn_code; d1.tier = 3;
+                            mark_info_fn(moe_info[il], d0.gu_code, d0.dn_code);
+                            h_exp0[key] = d0;
+                            h_exp1[key] = d1;
+                        }
+                    }
+                    INK_CK(cudaStreamSynchronize(up_st));
+                    std::fprintf(stderr, "[InkCUDA] Q8Planar fast loader: read=%.2fs copy=%.2fs dma_wait=%.2fs\n",
+                                 t_read_acc, t_copy_acc, t_wait_acc);
+                    for (auto& kv : fhandles) {
+                        for (void* h : kv.second) {
+                            if (!h) continue;
+#ifdef _WIN32
+                            CloseHandle((HANDLE)h);
+#else
+                            std::fclose((FILE*)h);
+#endif
+                        }
+                    }
+                    cudaEventDestroy(ev_dma[0]);
+                    cudaEventDestroy(ev_dma[1]);
+                    cudaStreamDestroy(up_st);
+                    cudaFree(d_sc_buf);
+                    cudaFree(d_raw_stage);
+                    cudaFreeHost(h_pin[0]);
+                    cudaFreeHost(h_pin[1]);
+                } else {
+                    (void)cudaGetLastError();
+                    if (h_pin[0]) cudaFreeHost(h_pin[0]);
+                    if (h_pin[1]) cudaFreeHost(h_pin[1]);
+                    if (d_raw_stage) cudaFree(d_raw_stage);
+                    if (d_sc_buf) cudaFree(d_sc_buf);
+                    all_q8pl_file = false;
+                }
+            }
+            if (!all_q8pl_file) {
+            const int half_e = std::max(1, E / 2);  // 64 experts/chunk (~541 MB) for 2x ping-pong DMA overlap
+            size_t max_chunk_b = 0;
+            for (int il = 0; il < man.c.n_phys; ++il) {
+                for (int r0 = 0; r0 < E; r0 += half_e) {
+                    const int r1 = std::min(E, r0 + half_e);
+                    size_t cb = 0;
+                    for (int r = r0; r < r1; ++r) cb += eff_bytes[il * E + r];
+                    max_chunk_b = std::max(max_chunk_b, cb);
+                }
+            }
+            uint8_t* h_pin[2] = {nullptr, nullptr};
+            bool pin_ok = (cudaHostAlloc(&h_pin[0], std::max<size_t>(256, max_chunk_b), cudaHostAllocDefault) == cudaSuccess) &&
+                          (cudaHostAlloc(&h_pin[1], std::max<size_t>(256, max_chunk_b), cudaHostAllocDefault) == cudaSuccess);
+            std::vector<uint8_t> h_fb[2];
+            if (!pin_ok) {
+                (void)cudaGetLastError();
+                if (h_pin[0]) { cudaFreeHost(h_pin[0]); h_pin[0] = nullptr; }
+                if (h_pin[1]) { cudaFreeHost(h_pin[1]); h_pin[1] = nullptr; }
+                h_fb[0].resize(std::max<size_t>(256, max_chunk_b));
+                h_fb[1].resize(std::max<size_t>(256, max_chunk_b));
+            }
+            cudaStream_t up_st = nullptr;
+            cudaEvent_t ev_up[2] = {nullptr, nullptr};
+            INK_CK(cudaSetDevice(primary_gpu));
+            INK_CK(cudaStreamCreateWithFlags(&up_st, cudaStreamNonBlocking));
+            INK_CK(cudaEventCreateWithFlags(&ev_up[0], cudaEventDisableTiming));
+            INK_CK(cudaEventCreateWithFlags(&ev_up[1], cudaEventDisableTiming));
+
+            // Background sequential OS page-cache prefetcher (fills Windows Standby/File Cache at full NVMe QD!)
+            std::atomic<bool> stop_pf{false};
+            std::thread pf_thr;
+#ifdef _WIN32
+            {
+                struct InkVmRange { void* VirtualAddress; size_t NumberOfBytes; };
+                using PrefetchVmFn = int(__stdcall*)(void*, size_t, InkVmRange*, unsigned long);
+                HMODULE h_k32 = GetModuleHandleA("kernel32.dll");
+                auto pPrefetchVm = h_k32 ? reinterpret_cast<PrefetchVmFn>(GetProcAddress(h_k32, "PrefetchVirtualMemory")) : nullptr;
+                if (pPrefetchVm) {
+                    HANDLE h_self = GetCurrentProcess();
+                    pf_thr = std::thread([&, pPrefetchVm, h_self]() {
+                        auto pf_span = [&](const uint8_t* base, size_t total_b) {
+                            constexpr size_t kStep = 128ull << 20;
+                            for (size_t o = 0; o < total_b && !stop_pf.load(std::memory_order_relaxed); o += kStep) {
+                                InkVmRange rng{const_cast<uint8_t*>(base + o), std::min(kStep, total_b - o)};
+                                pPrefetchVm(h_self, 1, &rng, 0);
+                            }
+                        };
+                        for (int il = 0; il < man.c.n_phys && !stop_pf.load(std::memory_order_relaxed); ++il) {
+                            const auto& lm = mf.gguf_adapter->layers[il];
+                            if (lm.gu_base) pf_span(lm.gu_base, (size_t)E * lm.gu_stride);
+                            if (!lm.is_fused_gu && lm.up_base) pf_span(lm.up_base, (size_t)E * lm.up_stride);
+                            if (lm.dn_base) pf_span(lm.dn_base, (size_t)E * lm.dn_stride);
+                        }
+                    });
+                }
+            }
+#endif
+            const unsigned n_thr = std::max(2u, std::min<unsigned>(16u, std::thread::hardware_concurrency()));
+            int buf_idx = 0;
+            bool ev_used[2] = {false, false};
+            for (int il = 0; il < man.c.n_phys; ++il) {
+                const auto& lm = mf.gguf_adapter->layers[il];
+                const bool is_q8pl = (use_q8_planar[il * E] != 0);
+                for (int r0 = 0; r0 < E; r0 += half_e) {
+                    const int r1 = std::min(E, r0 + half_e);
+                    if (ev_used[buf_idx]) INK_CK(cudaEventSynchronize(ev_up[buf_idx]));
+                    uint8_t* stage = pin_ok ? h_pin[buf_idx] : h_fb[buf_idx].data();
+                    const size_t base_gpu_off = dst_off[il * E + r0];
+                    size_t chunk_bytes = 0;
+                    for (int r = r0; r < r1; ++r) chunk_bytes += eff_bytes[il * E + r];
+
+                    std::atomic<int> next_r{r0};
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_thr);
+                    for (unsigned t = 0; t < n_thr; ++t) {
+                        workers.emplace_back([&]() {
+                            while (true) {
+                                const int r = next_r.fetch_add(1, std::memory_order_relaxed);
+                                if (r >= r1) break;
+                                const int di = il * E + r;
+                                const auto& e_ent = dir[di];
+                                const int eid = e_ent.expert_id;
+                                uint8_t* dst = stage + (dst_off[di] - base_gpu_off);
+
+                                if (is_q8pl) {
+                                    // Lossless bit-exact Q8_0 -> FMT_Q8_0_PLANAR (16B aligned qs + fp16 scales, 8-gate/8-up interleaved)
+                                    InkQ8PlanarHeader ph{};
+                                    ph.magic = 0x5138504Cu;
+                                    ph.flags = 0u;
+                                    ph.gate_scale = lm.gate_scale[eid];
+                                    ph.up_scale   = lm.up_scale[eid];
+                                    ph.dn_scale   = lm.dn_scale[eid];
+                                    std::memcpy(dst, &ph, sizeof(ph));
+
+                                    constexpr int NB_D = kInkHidden / 32;  // 72
+                                    constexpr int NB_F = kInkInter / 32;   // 36
+                                    constexpr size_t rb_gu = (size_t)NB_D * 34u;
+                                    constexpr size_t rb_dn = (size_t)NB_F * 34u;
+                                    const uint8_t* g_src = lm.gu_base + (size_t)eid * lm.gu_stride;
+                                    const uint8_t* u_src = lm.is_fused_gu
+                                        ? (g_src + (size_t)kInkInter * rb_gu)
+                                        : (lm.up_base + (size_t)eid * lm.up_stride);
+                                    const uint8_t* d_src = lm.dn_base + (size_t)eid * lm.dn_stride;
+
+                                    int8_t*   w13_qs = reinterpret_cast<int8_t*>(dst + kQ8PlW13QsOff);
+                                    uint16_t* w13_d  = reinterpret_cast<uint16_t*>(dst + kQ8PlW13DOff);
+                                    auto unpack_row = [](const uint8_t* src_r, int8_t* dq, uint16_t* dd, int nblk) {
+                                        for (int b = 0; b < nblk; ++b) {
+                                            const uint8_t* blk = src_r + (size_t)b * 34u;
+                                            std::memcpy(dd + b, blk, 2);
+                                            std::memcpy(dq + (size_t)b * 32u, blk + 2, 32);
+                                        }
+                                    };
+                                    for (int fg = 0; fg < kInkInter / 8; ++fg) {
+                                        for (int j = 0; j < 8; ++j) {
+                                            const int f  = fg * 8 + j;
+                                            const int rg = fg * 16 + j;
+                                            const int ru = rg + 8;
+                                            unpack_row(g_src + (size_t)f * rb_gu, w13_qs + (size_t)rg * kInkHidden, w13_d + (size_t)rg * NB_D, NB_D);
+                                            unpack_row(u_src + (size_t)f * rb_gu, w13_qs + (size_t)ru * kInkHidden, w13_d + (size_t)ru * NB_D, NB_D);
+                                        }
+                                    }
+                                    int8_t*   w2_qs = reinterpret_cast<int8_t*>(dst + kQ8PlDnOff);
+                                    uint16_t* w2_d  = reinterpret_cast<uint16_t*>(dst + kQ8PlDnOff + kQ8PlW2DOff);
+                                    for (int rr = 0; rr < kInkHidden; ++rr) {
+                                        unpack_row(d_src + (size_t)rr * rb_dn, w2_qs + (size_t)rr * kInkInter, w2_d + (size_t)rr * NB_F, NB_F);
+                                    }
+                                } else if (!lm.is_nvfp4_to_sf4) {
+                                    InkGgufExpertHeader gh{};
+                                    gh.magic = 0x47475546u;
+                                    gh.gu_type = lm.gu_type;
+                                    gh.dn_type = lm.dn_type;
+                                    gh.flags = 0u;
+                                    gh.gate_scale = lm.gate_scale[eid];
+                                    gh.up_scale   = lm.up_scale[eid];
+                                    gh.dn_scale   = lm.dn_scale[eid];
+                                    gh.reserved   = 0u;
+                                    std::memcpy(dst, &gh, sizeof(gh));
+                                    auto read_part = [&](const uint8_t* mbase, const std::string& fpath, uint64_t foff, size_t stride, uint8_t* out_p) {
+                                        if (mbase) {
+                                            std::memcpy(out_p, mbase + (size_t)eid * stride, stride);
+                                            return;
+                                        }
+#ifdef _WIN32
+                                        HANDLE fh = CreateFileA(fpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                        if (fh != INVALID_HANDLE_VALUE) {
+                                            LARGE_INTEGER li;
+                                            li.QuadPart = (LONGLONG)(foff + (uint64_t)eid * stride);
+                                            SetFilePointerEx(fh, li, nullptr, FILE_BEGIN);
+                                            size_t done = 0;
+                                            while (done < stride) {
+                                                DWORD want = (DWORD)std::min<size_t>(16ull << 20, stride - done);
+                                                DWORD got = 0;
+                                                if (!ReadFile(fh, out_p + done, want, &got, nullptr) || got == 0) break;
+                                                done += got;
+                                            }
+                                            CloseHandle(fh);
+                                        }
+#endif
+                                    };
+                                    if (lm.is_fused_gu) {
+                                        read_part(lm.gu_base, lm.gu_file, lm.gu_file_off, lm.gu_stride, dst + 32);
+                                    } else {
+                                        read_part(lm.gu_base, lm.gu_file, lm.gu_file_off, lm.gu_stride, dst + 32);
+                                        read_part(lm.up_base, lm.up_file, lm.up_file_off, lm.up_stride, dst + 32 + lm.gu_stride);
+                                    }
+                                    read_part(lm.dn_base, lm.dn_file, lm.dn_file_off, lm.dn_stride, dst + lm.dn_offset);
+                                } else {
+                                    std::vector<uint8_t> tmp_b;
+                                    std::string lerr;
+                                    mf.read_expert_body(di, tmp_b, lerr);
+                                    if (!tmp_b.empty()) std::memcpy(dst, tmp_b.data(), std::min(tmp_b.size(), eff_bytes[di]));
+                                }
+                            }
+                        });
+                    }
+                    for (auto& w : workers) w.join();
+
+                    // Upload all 64 experts (~541 MB) in ONE contiguous async DMA overlapping next half-layer read!
+                    INK_CK(cudaMemcpyAsync(d_sec4 + base_gpu_off, stage, chunk_bytes, cudaMemcpyHostToDevice, up_st));
+                    INK_CK(cudaEventRecord(ev_up[buf_idx], up_st));
+                    ev_used[buf_idx] = true;
+                    buf_idx ^= 1;
+
+                    for (int r = r0; r < r1; ++r) {
+                        const int di = il * E + r;
+                        const auto& e_ent = dir[di];
+                        const int key = il * E + e_ent.expert_id;
+                        InkExpertDev d0{}, d1{};
+                        d0.body_off = dst_off[di];
+                        d0.dn_off   = is_q8pl ? kQ8PlDnOff : e_ent.dn_offset;
+                        d0.gu_code  = is_q8pl ? (uint8_t)FMT_Q8_0_PLANAR : e_ent.gu_code_id;
+                        d0.dn_code  = is_q8pl ? (uint8_t)FMT_Q8_0_PLANAR : e_ent.dn_code_id;
+                        d0.tier     = 0;
+                        d1.body_off = 0; d1.dn_off = d0.dn_off; d1.gu_code = d0.gu_code; d1.dn_code = d0.dn_code; d1.tier = 3;
+                        mark_info_fn(moe_info[il], d0.gu_code, d0.dn_code);
+                        h_exp0[key] = d0;
+                        h_exp1[key] = d1;
+                    }
+                }
+            }
+            stop_pf.store(true, std::memory_order_relaxed);
+            if (pf_thr.joinable()) pf_thr.join();
+            INK_CK(cudaStreamSynchronize(up_st));
+            cudaEventDestroy(ev_up[0]);
+            cudaEventDestroy(ev_up[1]);
+            cudaStreamDestroy(up_st);
+            if (pin_ok) {
+                cudaFreeHost(h_pin[0]);
+                cudaFreeHost(h_pin[1]);
+            }
+            }  // end if (!all_q8pl_file)
+        } else {
         // Process layer-by-layer: sequential file read, then multi-threaded CPU repack for any exotic GGUF->SF4 experts!
         for (int il = 0; il < man.c.n_phys; ++il) {
             const int E = man.c.n_experts;
@@ -1459,6 +1923,7 @@ struct InkCudaModel {
                 h_exp1[key] = d1;
             }
         }
+        }  // end else (!fast_gguf_gpu0)
         INK_CK(cudaSetDevice(primary_gpu));
         if (n_host_experts > 0) {
             hybrid.start_workers(cpu_threads);
@@ -1534,7 +1999,7 @@ struct InkCudaModel {
 
         // 5. Optional unembed screening index
         const auto& ui = man.get("model.llm.unembed.weight");
-        if (build_screen && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K)) {
+        if (build_screen && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K || ui.fmt == FMT_Q8_0_PLANAR)) {
             INK_CK(ink_cuda_mem_info(&vf0, &vt0, primary_gpu));
             if (vf0 > (2048ull << 20)) {
                 unembed_screen.V = man.c.vocab_unpadded;
@@ -1544,6 +2009,10 @@ struct InkCudaModel {
                 if (ui.fmt == FMT_BF16) {
                     k_ink_build_unembed_screen_bf16<<<(unembed_screen.V + 7) / 8, 256>>>(
                         reinterpret_cast<const uint16_t*>(d_trunk + ui.off),
+                        unembed_screen.q8, unembed_screen.sc, unembed_screen.eps, unembed_screen.V);
+                } else if (ui.fmt == FMT_Q8_0_PLANAR) {
+                    k_ink_build_unembed_screen_q8_0_planar<<<(unembed_screen.V + 7) / 8, 256>>>(
+                        d_trunk + ui.off, (int)ui.rows(),
                         unembed_screen.q8, unembed_screen.sc, unembed_screen.eps, unembed_screen.V);
                 } else {
                     k_ink_build_unembed_screen_s6k<<<(unembed_screen.V + 7) / 8, 256>>>(
@@ -1743,14 +2212,15 @@ struct InkCudaRunner {
     float *h_ep_x = nullptr, *h_ep_w = nullptr, *h_ep_y = nullptr;
     int32_t *h_ep_idx = nullptr;
 
-    // 48-Visit CUDA Graph cache (keyed by M, is_tree, capture_taps)
+    // 48-Visit CUDA Graph cache (keyed by M, is_tree, capture_taps, kv_fp8, slot0)
     struct GraphKey {
         int M;
         int is_tree;
         int want_taps;
         int kv_fp8;
+        int slot0;
         bool operator==(const GraphKey& o) const {
-            return M == o.M && is_tree == o.is_tree && want_taps == o.want_taps && kv_fp8 == o.kv_fp8;
+            return M == o.M && is_tree == o.is_tree && want_taps == o.want_taps && kv_fp8 == o.kv_fp8 && slot0 == o.slot0;
         }
     };
     struct GraphEntry {
@@ -2630,21 +3100,44 @@ struct InkCudaRunner {
         const bool cur_attn_fp16 = m.ls_active ? m.stage_trunk_attn_fp16[cur_stage] : m.trunk_attn_fp16;
         const bool is_fp16 = cur_attn_fp16 && (names[0].find(".attn.") != std::string::npos);
         const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
-        bool can_fuse = (count <= 5) && ((ti0.fmt == FMT_BF16 && M <= bf16_gemv_max) || (ti0.fmt == FMT_Q8ROW && M <= 16));
+        bool can_fuse = (count <= 5) && ((ti0.fmt == FMT_BF16 && M <= bf16_gemv_max) ||
+                                         (ti0.fmt == FMT_Q8ROW && M <= 16) ||
+                                         (ti0.fmt == FMT_Q8_0_PLANAR && M <= 16 && (K % 32) == 0 && K <= kInkQDim));
         InkMultiProj mp{};
+        InkMultiProjQ8Pl mpq{};
         mp.count = count;
         mp.cumN[0] = 0;
+        mpq.count = count;
+        mpq.cumN[0] = 0;
         for (int i = 0; i < count; ++i) {
             const auto& ti = m.tinfo(names[i]);
             if (ti.fmt != ti0.fmt || (int)ti.cols() != K) { can_fuse = false; break; }
             if (cur_attn_fp16 && ((names[i].find(".attn.") != std::string::npos) != is_fp16)) { can_fuse = false; break; }
-            mp.W[i] = m.trunk_ptr_stage(cur_stage, names[i]);
+            const uint8_t* wptr = m.trunk_ptr_stage(cur_stage, names[i]);
+            mp.W[i] = wptr;
             mp.Y[i] = Ys[i];
             mp.N[i] = (int)ti.rows();
             mp.cumN[i + 1] = mp.cumN[i] + mp.N[i];
+            mpq.Wq[i] = reinterpret_cast<const int8_t*>(wptr);
+            mpq.Wd[i] = reinterpret_cast<const uint16_t*>(wptr + (size_t)ti.rows() * K);
+            mpq.Y[i]  = Ys[i];
+            mpq.N[i]  = (int)ti.rows();
+            mpq.cumN[i + 1] = mpq.cumN[i] + mpq.N[i];
         }
         if (can_fuse) {
             const int grid = (mp.cumN[count] + 7) / 8;
+            if (ti0.fmt == FMT_Q8_0_PLANAR) {
+                if (M == 1) {
+                    k_ink_gemv_multi_q8_0_planar_m1<<<grid, 128, 0, st>>>(mpq, X, K);
+                } else {
+                    const int nblk = M * (K / 32);
+                    k_ink_quant_q8_1_g32<<<(nblk + 7) / 8, 256, 0, st>>>(X, cur_moe_ws->xq_g32, M, K);
+                    if (M <= 4)      k_ink_gemv_multi_q8_0_planar_preq<4><<<grid, 128, 0, st>>>(mpq, cur_moe_ws->xq_g32, M, K);
+                    else if (M <= 8) k_ink_gemv_multi_q8_0_planar_preq<8><<<grid, 128, 0, st>>>(mpq, cur_moe_ws->xq_g32, M, K);
+                    else             k_ink_gemv_multi_q8_0_planar_preq<16><<<grid, 128, 0, st>>>(mpq, cur_moe_ws->xq_g32, M, K);
+                }
+                return;
+            }
             if (ti0.fmt == FMT_BF16) {
                 if (is_fp16) {
                     if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
@@ -2732,6 +3225,35 @@ struct InkCudaRunner {
                     W, CUDA_R_32F, K, X, CUDA_R_32F, K, &beta, Y, CUDA_R_32F, N,
                     cur_cc >= 80 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        } else if (ti.fmt == FMT_Q8_0_PLANAR) {
+            const int total_N = (int)ti.rows();
+            if (M <= 16 && (K % 32) == 0 && K <= kInkQDim) {
+                InkMultiProjQ8Pl mpq{};
+                mpq.Wq[0] = reinterpret_cast<const int8_t*>(W);
+                mpq.Wd[0] = reinterpret_cast<const uint16_t*>(W + (size_t)total_N * K);
+                mpq.Y[0] = Y; mpq.N[0] = N; mpq.cumN[0] = 0; mpq.cumN[1] = N; mpq.count = 1;
+                const int grid = (N + 7) / 8;
+                if (M == 1) {
+                    k_ink_gemv_multi_q8_0_planar_m1<<<grid, 128, 0, st>>>(mpq, X, K);
+                } else {
+                    const int nblk = M * (K / 32);
+                    k_ink_quant_q8_1_g32<<<(nblk + 7) / 8, 256, 0, st>>>(X, cur_moe_ws->xq_g32, M, K);
+                    if (M <= 4)      k_ink_gemv_multi_q8_0_planar_preq<4><<<grid, 128, 0, st>>>(mpq, cur_moe_ws->xq_g32, M, K);
+                    else if (M <= 8) k_ink_gemv_multi_q8_0_planar_preq<8><<<grid, 128, 0, st>>>(mpq, cur_moe_ws->xq_g32, M, K);
+                    else             k_ink_gemv_multi_q8_0_planar_preq<16><<<grid, 128, 0, st>>>(mpq, cur_moe_ws->xq_g32, M, K);
+                }
+            } else {
+                const size_t cap = (size_t)kInkDsparkInter * kInkHidden;
+                const size_t max_tile = (cur_cc < 70) ? (cap / 3) : cap;
+                const int tile_n = std::min(N, (int)(max_tile / (size_t)K));
+                __nv_bfloat16* w_dst = (cur_cc < 70) ? (d_w_scratch + 2 * (cap / 3)) : d_w_scratch;
+                for (int n0 = 0; n0 < N; n0 += tile_n) {
+                    const int nt = std::min(tile_n, N - n0);
+                    dim3 dg(((K >> 2) + 255) / 256, nt);
+                    k_ink_q8_0_planar_to_bf16<<<dg, 256, 0, st>>>(W, w_dst, nt, K, n0, total_N);
+                    gemm_bf16_compat(w_dst, X, Y + n0, M, nt, K, N, reuse_x_bf16 || (n0 > 0), true);
+                }
             }
         } else if (ti.fmt == FMT_Q8ROW) {
             if (M > 16 && cur_cc == 61 && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) {
@@ -3369,8 +3891,8 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tok_ids, slot_buf, (size_t)M * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, h_pos, (size_t)M * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0) {
-            GraphKey key{M, 0, want_taps ? 1 : 0, (int)kv_dtype};
+        if (use_cuda_graph && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 >= 0 && slot0 < 8) {
+            GraphKey key{M, 0, want_taps ? 1 : 0, (int)kv_dtype, slot0};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
             if (!exec) {
@@ -3425,8 +3947,8 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tree_anc,  h_bytes + 128, kInkMaxTree * kInkMaxTreeDepth, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_tree_dep,  h_bytes + 384, kInkMaxTree, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !m.ls_active && max_passes_override == 0 && slot0 == 0 && M <= tree_cap && m.n_host_experts == 0) {
-            GraphKey key{M, 2, want_taps ? 1 : 0, (int)kv_dtype};
+        if (use_cuda_graph && !m.ls_active && max_passes_override == 0 && slot0 >= 0 && slot0 < 8 && M <= tree_cap && m.n_host_experts == 0) {
+            GraphKey key{M, 2, want_taps ? 1 : 0, (int)kv_dtype, slot0};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
             if (!exec) {
@@ -3468,7 +3990,7 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_pos, slot_buf + 2 * B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
 
         if (use_cuda_graph && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || B == 1)) {
-            GraphKey key{B, 10, want_taps ? 1 : 0, (int)kv_dtype};
+            GraphKey key{B, 10, want_taps ? 1 : 0, (int)kv_dtype, -1};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
             if (!exec) {
@@ -3503,7 +4025,7 @@ struct InkCudaRunner {
     void head_argmax_exact(int M, int32_t* h_out_ids) {
         prof_mark_start();
         const auto& ui = m.tinfo("model.llm.unembed.weight");
-        if (m.unembed_screen.ready && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K) && M <= kInkMaxTree) {
+        if (m.unembed_screen.ready && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K || ui.fmt == FMT_Q8_0_PLANAR) && M <= kInkMaxTree) {
             const int V = m.man.c.vocab_unpadded;
             const int g1 = (V + 7) / 8;
             for (int m0 = 0; m0 < M; m0 += 8) {
@@ -3530,6 +4052,9 @@ struct InkCudaRunner {
                 if (ui.fmt == FMT_BF16) {
                     k_ink_screen_eval_bf16<<<mc, 256, 0, st>>>(
                         (const uint16_t*)(m.d_trunk + ui.off), hm, d_cand_ids, d_cand_cnt, 4096, d_argmax + m0, mc);
+                } else if (ui.fmt == FMT_Q8_0_PLANAR) {
+                    k_ink_screen_eval_q8_0_planar<<<mc, 256, 0, st>>>(
+                        m.d_trunk + ui.off, (int)ui.rows(), hm, d_cand_ids, d_cand_cnt, 4096, d_argmax + m0, mc);
                 } else {
                     k_ink_screen_eval_s6k<<<mc, 256, 0, st>>>(
                         m.d_trunk + ui.off, hm, d_cand_ids, d_cand_cnt, 4096, d_argmax + m0, mc);

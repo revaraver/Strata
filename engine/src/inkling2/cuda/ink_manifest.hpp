@@ -103,10 +103,7 @@ struct InkManifest {
     bool has_dspark = false;
 
     const TensorInfo& get(const std::string& name) const {
-        auto it = trunk.find(name);
-        if (it != trunk.end()) return it->second;
-        auto it2 = dspark.find(name);
-        if (it2 != dspark.end()) return it2->second;
+        if (const TensorInfo* p = find(name)) return *p;
         std::fprintf(stderr, "strata-inkling: missing tensor '%s'\n", name.c_str());
         std::exit(2);
     }
@@ -115,6 +112,13 @@ struct InkManifest {
         if (it != trunk.end()) return &it->second;
         auto it2 = dspark.find(name);
         if (it2 != dspark.end()) return &it2->second;
+        if (name.rfind("dspark.", 0) == 0) {
+            auto it3 = dspark.find(name.substr(7));
+            if (it3 != dspark.end()) return &it3->second;
+        } else {
+            auto it3 = dspark.find("dspark." + name);
+            if (it3 != dspark.end()) return &it3->second;
+        }
         return nullptr;
     }
 };

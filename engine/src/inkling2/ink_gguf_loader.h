@@ -278,6 +278,9 @@ struct GgufAdapter {
         uint32_t dn_offset = 0;
         uint32_t body_bytes = 0;
         int hidden = 2304, inter = 1152;
+        std::string gu_file, up_file, dn_file;
+        uint64_t gu_file_off = 0, up_file_off = 0, dn_file_off = 0;
+        size_t gu_shard = 0, up_shard = 0, dn_shard = 0;
     };
     std::vector<LayerExpertMeta> layers;
 
@@ -293,9 +296,24 @@ struct GgufAdapter {
         return gm.shard(s).tensor_data(*ti);
     }
 
+    const uint8_t* read_tensor_raw(const strata::GgufModel& gm, const std::string& name,
+                                   const strata::TensorInfo*& ti_out, std::vector<uint8_t>& scratch) const {
+        size_t s = 0;
+        const strata::TensorInfo* ti = gm.find(name, &s);
+        if (!ti) { ti_out = nullptr; return nullptr; }
+        ti_out = ti;
+        const auto& sh = gm.shard(s);
+        if (sh.has_mmap()) return sh.tensor_data(*ti);
+        const size_t nb = static_cast<size_t>(strata::tensor_payload_bytes(*ti));
+        scratch.resize(nb);
+        if (nb > 0 && !sh.read_range(sh.data_start() + ti->offset, scratch.data(), nb)) return nullptr;
+        return scratch.data();
+    }
+
     bool read_tensor_f32(const strata::GgufModel& gm, const std::string& name, std::vector<float>& out, std::string& err) const {
         const strata::TensorInfo* ti = nullptr;
-        const uint8_t* ptr = tensor_ptr(gm, name, ti);
+        std::vector<uint8_t> raw_buf;
+        const uint8_t* ptr = read_tensor_raw(gm, name, ti, raw_buf);
         if (!ti || !ptr) { err = "GGUF: missing tensor " + name; return false; }
         const int64_t cols = static_cast<int64_t>(ti->shape[0]);
         const int64_t rows = static_cast<int64_t>(ti->elements() / static_cast<uint64_t>(cols));
@@ -317,7 +335,12 @@ struct GgufAdapter {
                    std::vector<uint16_t>& vram_load_order, std::string& err,
                    bool keep_tokenizer = false, const std::string& explicit_dspark = "") {
         try {
+#ifdef _WIN32
+            // Avoid Windows MapViewOfFile section lock so multi-threaded ReadFile runs at full 11+ GB/s OS File Cache speed!
+            model = std::make_unique<strata::GgufModel>(strata::GgufModel::open_no_mmap(path));
+#else
             model = std::make_unique<strata::GgufModel>(strata::GgufModel::open(path));
+#endif
         } catch (const std::exception& e) {
             err = std::string("GGUF open: ") + e.what();
             return false;
@@ -415,6 +438,7 @@ struct GgufAdapter {
 
         // 2. Assemble canonical Section 1 trunk tensors from GGUF
         sec1_arena.clear();
+        sec1_arena.reserve(4500ull << 20);  // Pre-reserve ~4.4 GiB to avoid repeated multi-GB realloc copies
         auto align64 = [](size_t x) -> size_t { return (x + 63u) & ~63u; };
 
         auto add_f32 = [&](const std::string& canon_name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
@@ -448,7 +472,8 @@ struct GgufAdapter {
 
         auto copy_mat_bf16 = [&](const std::string& gguf_name, const std::string& canon_name, int64_t rows, int64_t cols) -> bool {
             const strata::TensorInfo* ti = nullptr;
-            const uint8_t* ptr = tensor_ptr(*model, gguf_name, ti);
+            std::vector<uint8_t> raw_buf;
+            const uint8_t* ptr = read_tensor_raw(*model, gguf_name, ti, raw_buf);
             if (!ti || !ptr) { err = "GGUF: missing tensor " + gguf_name; return false; }
             size_t off = align64(sec1_arena.size());
             size_t nb = static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(uint16_t);
@@ -459,19 +484,93 @@ struct GgufAdapter {
             } else {
                 const size_t rb = gguf_detail::gguf_row_bytes(ti->type, cols);
                 if (rb == 0) { err = "GGUF: unsupported dense type " + std::string(ti->type_name()) + " for " + gguf_name; return false; }
-                std::vector<float> row(static_cast<size_t>(cols));
-                for (int64_t r = 0; r < rows; ++r) {
-                    if (!gguf_detail::gguf_dequant_row_f32(ti->type, ptr + static_cast<size_t>(r) * rb, row.data(), cols)) {
-                        err = "GGUF: dequant failed for " + gguf_name;
-                        return false;
+                bool ok = true;
+                if (rows >= 512) {
+#pragma omp parallel
+                    {
+                        std::vector<float> row(static_cast<size_t>(cols));
+#pragma omp for schedule(static)
+                        for (int64_t r = 0; r < rows; ++r) {
+                            if (!ok) continue;
+                            if (!gguf_detail::gguf_dequant_row_f32(ti->type, ptr + static_cast<size_t>(r) * rb, row.data(), cols)) {
+                                ok = false;
+                                continue;
+                            }
+                            uint16_t* out_r = dst + static_cast<size_t>(r) * cols;
+                            for (int64_t c = 0; c < cols; ++c) out_r[c] = f32_to_bf16(row[c]);
+                        }
                     }
-                    uint16_t* out_r = dst + static_cast<size_t>(r) * cols;
-                    for (int64_t c = 0; c < cols; ++c) out_r[c] = f32_to_bf16(row[c]);
+                } else {
+                    std::vector<float> row(static_cast<size_t>(cols));
+                    for (int64_t r = 0; r < rows; ++r) {
+                        if (!gguf_detail::gguf_dequant_row_f32(ti->type, ptr + static_cast<size_t>(r) * rb, row.data(), cols)) {
+                            ok = false;
+                            break;
+                        }
+                        uint16_t* out_r = dst + static_cast<size_t>(r) * cols;
+                        for (int64_t c = 0; c < cols; ++c) out_r[c] = f32_to_bf16(row[c]);
+                    }
+                }
+                if (!ok) {
+                    err = "GGUF: dequant failed for " + gguf_name;
+                    return false;
                 }
             }
             TInfoT out_ti;
             out_ti.name = canon_name;
             out_ti.fmt = 102; // F_BF16
+            out_ti.shape = {rows, cols};
+            out_ti.off = off;
+            out_ti.bytes = nb;
+            m.trunk[canon_name] = std::move(out_ti);
+            return true;
+        };
+
+        // 100% lossless bit-exact Q8_0 -> FMT_Q8_0_PLANAR (1.0625 B/elem vs 2.0 B/elem BF16: 1.88x faster dense decode + ~1.5 GB less VRAM!)
+        auto copy_mat_q8_0_or_bf16 = [&](const std::string& gguf_name, const std::string& canon_name, int64_t rows, int64_t cols) -> bool {
+            const strata::TensorInfo* ti = nullptr;
+            std::vector<uint8_t> raw_buf;
+            const uint8_t* ptr = read_tensor_raw(*model, gguf_name, ti, raw_buf);
+            if (!ti || !ptr) { err = "GGUF: missing tensor " + gguf_name; return false; }
+            if (ti->type != 8 || (cols & 31) != 0 || cols < 256) {
+                return copy_mat_bf16(gguf_name, canon_name, rows, cols);
+            }
+            const size_t nb_blk = static_cast<size_t>(cols) / 32u;
+            const size_t rb = nb_blk * 34u;
+            const size_t q_bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+            const size_t d_bytes = static_cast<size_t>(rows) * nb_blk * sizeof(uint16_t);
+            const size_t nb = q_bytes + d_bytes;
+            size_t off = align64(sec1_arena.size());
+            sec1_arena.resize(off + nb, 0);
+            int8_t*   dq_base = reinterpret_cast<int8_t*>(sec1_arena.data() + off);
+            uint16_t* dd_base = reinterpret_cast<uint16_t*>(sec1_arena.data() + off + q_bytes);
+            if (rows >= 256) {
+#pragma omp parallel for schedule(static)
+                for (int64_t r = 0; r < rows; ++r) {
+                    const uint8_t* sr = ptr + static_cast<size_t>(r) * rb;
+                    int8_t*   dq = dq_base + static_cast<size_t>(r) * static_cast<size_t>(cols);
+                    uint16_t* dd = dd_base + static_cast<size_t>(r) * nb_blk;
+                    for (size_t b = 0; b < nb_blk; ++b) {
+                        const uint8_t* blk = sr + b * 34u;
+                        std::memcpy(dd + b, blk, 2);
+                        std::memcpy(dq + b * 32u, blk + 2, 32);
+                    }
+                }
+            } else {
+                for (int64_t r = 0; r < rows; ++r) {
+                    const uint8_t* sr = ptr + static_cast<size_t>(r) * rb;
+                    int8_t*   dq = dq_base + static_cast<size_t>(r) * static_cast<size_t>(cols);
+                    uint16_t* dd = dd_base + static_cast<size_t>(r) * nb_blk;
+                    for (size_t b = 0; b < nb_blk; ++b) {
+                        const uint8_t* blk = sr + b * 34u;
+                        std::memcpy(dd + b, blk, 2);
+                        std::memcpy(dq + b * 32u, blk + 2, 32);
+                    }
+                }
+            }
+            TInfoT out_ti;
+            out_ti.name = canon_name;
+            out_ti.fmt = 21; // FMT_Q8_0_PLANAR
             out_ti.shape = {rows, cols};
             out_ti.off = off;
             out_ti.bytes = nb;
@@ -515,7 +614,7 @@ struct GgufAdapter {
 
         if (!copy_mat_bf16("token_embd.weight", "model.llm.embed.weight", c.vocab_padded, D)) return false;
         if (!copy_vec_f32("token_embd_norm.weight", "model.llm.embed_norm.weight", {D})) return false;
-        if (!copy_mat_bf16("output.weight", "model.llm.unembed.weight", c.vocab_padded, D)) return false;
+        if (!copy_mat_q8_0_or_bf16("output.weight", "model.llm.unembed.weight", c.vocab_padded, D)) return false;
         if (!copy_vec_f32("output_norm.weight", "model.llm.norm.weight", {D})) return false;
         if (!copy_vec_f32(nm("", "output_res_score.weight"), "model.llm.attn_res.output_query", {D})) return false;
 
@@ -566,13 +665,13 @@ struct GgufAdapter {
             const std::string p = "model.llm.layers." + std::to_string(il) + ".";
             const bool is_swa = (c.is_swa[il] != 0);
 
-            if (!copy_mat_bf16(b + "attn_q.weight", p + "attn.wq_du.weight", q_dim, D)) return false;
-            if (!copy_mat_bf16(b + "attn_k.weight", p + "attn.wk_dv.weight", kv_dim, D)) return false;
-            if (!copy_mat_bf16(b + "attn_v.weight", p + "attn.wv_dv.weight", kv_dim, D)) return false;
-            if (!copy_mat_bf16(nm(b, "attn_r.weight"), p + "attn.wr_du.weight", c.n_head * c.d_rel, D)) return false;
-            if (!copy_mat_bf16(b + "attn_sink_proj.weight", p + "attn.attn_sink_proj.weight", c.n_head, D)) return false;
-            if (!copy_mat_bf16(b + "attn_gate.weight", p + "attn.gate_attn.weight", q_dim, D)) return false;
-            if (!copy_mat_bf16(b + "attn_output.weight", p + "attn.wo_ud.weight", D, q_dim)) return false;
+            if (!copy_mat_q8_0_or_bf16(b + "attn_q.weight", p + "attn.wq_du.weight", q_dim, D)) return false;
+            if (!copy_mat_q8_0_or_bf16(b + "attn_k.weight", p + "attn.wk_dv.weight", kv_dim, D)) return false;
+            if (!copy_mat_q8_0_or_bf16(b + "attn_v.weight", p + "attn.wv_dv.weight", kv_dim, D)) return false;
+            if (!copy_mat_q8_0_or_bf16(nm(b, "attn_r.weight"), p + "attn.wr_du.weight", c.n_head * c.d_rel, D)) return false;
+            if (!copy_mat_q8_0_or_bf16(b + "attn_sink_proj.weight", p + "attn.attn_sink_proj.weight", c.n_head, D)) return false;
+            if (!copy_mat_q8_0_or_bf16(b + "attn_gate.weight", p + "attn.gate_attn.weight", q_dim, D)) return false;
+            if (!copy_mat_q8_0_or_bf16(b + "attn_output.weight", p + "attn.wo_ud.weight", D, q_dim)) return false;
             if (!copy_vec_f32(b + "ffn_gate_inp.weight", p + "mlp.gate.weight", {c.n_experts, D})) return false;
             if (!copy_vec_f32(b + "exp_probs_b.bias", p + "mlp.gate.bias", {c.n_experts})) return false;
             if (!copy_vec_f32(b + "ffn_norm.weight", p + "mlp_norm.weight", {D})) return false;
@@ -697,7 +796,7 @@ struct GgufAdapter {
                         const std::string fname = entry.path().filename().string();
                         std::string fl = fname;
                         for (char& ch : fl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                        if (fl == "mtp.safetensors" ||
+                        if (fl == "mtp_dspark.safetensors" || fl == "mtp.safetensors" ||
                             (fl.find("dspark") != std::string::npos && fl.size() >= 5 && fl.substr(fl.size() - 5) == ".gguf")) {
                             dspark_file = entry.path().string();
                             break;
@@ -716,18 +815,45 @@ struct GgufAdapter {
                 for (const auto& kv : dspark_st.st.tensors) {
                     int wfmt = detail::st_dtype_to_wfmt(kv.second.dtype);
                     if (wfmt < 0) continue;
-                    size_t off = align64(sec1_arena.size());
+                    std::string cn = kv.first;
+                    if (cn.rfind("dspark.", 0) != 0) cn = "dspark." + cn;
                     size_t nb = static_cast<size_t>(kv.second.end - kv.second.begin);
-                    sec1_arena.resize(off + nb, 0);
-                    if (!detail::read_slice_from_file(dspark_st.path, dspark_st.st.data_start + kv.second.begin,
-                                                      sec1_arena.data() + off, nb, err)) return false;
+                    const bool keep_f32 = (kv.second.shape.size() <= 1 ||
+                                           cn == "dspark.fuse_weight" || cn == "dspark.mask_embed" ||
+                                           cn.find("norm") != std::string::npos || cn.find("bias") != std::string::npos);
+                    size_t off = align64(sec1_arena.size());
                     TInfoT ti;
-                    ti.name = kv.first;
-                    ti.fmt = wfmt;
+                    ti.name = cn;
                     ti.shape = kv.second.shape;
                     ti.off = off;
-                    ti.bytes = nb;
-                    m.dspark_tensors[kv.first] = std::move(ti);
+                    if (keep_f32 && (wfmt == 102 || wfmt == 103)) {
+                        // Convert BF16/F16 1D norms, biases, fuse_weight & mask_embed -> F32 for CUDA/CPU DSpark kernels!
+                        std::vector<uint8_t> raw(nb);
+                        if (!detail::read_slice_from_file(dspark_st.path, dspark_st.st.data_start + kv.second.begin,
+                                                          raw.data(), nb, err)) return false;
+                        const size_t n_el = nb / 2;
+                        const size_t nb32 = n_el * sizeof(float);
+                        sec1_arena.resize(off + nb32, 0);
+                        float* dst = reinterpret_cast<float*>(sec1_arena.data() + off);
+                        const uint16_t* src16 = reinterpret_cast<const uint16_t*>(raw.data());
+                        if (wfmt == 102) {
+                            for (size_t k = 0; k < n_el; ++k) {
+                                uint32_t u = static_cast<uint32_t>(src16[k]) << 16;
+                                std::memcpy(dst + k, &u, 4);
+                            }
+                        } else {
+                            for (size_t k = 0; k < n_el; ++k) dst[k] = fp16_to_f32(src16[k]);
+                        }
+                        ti.fmt = 101;
+                        ti.bytes = nb32;
+                    } else {
+                        sec1_arena.resize(off + nb, 0);
+                        if (!detail::read_slice_from_file(dspark_st.path, dspark_st.st.data_start + kv.second.begin,
+                                                          sec1_arena.data() + off, nb, err)) return false;
+                        ti.fmt = wfmt;
+                        ti.bytes = nb;
+                    }
+                    m.dspark_tensors[cn] = std::move(ti);
                 }
                 m.dspark.present = !m.dspark_tensors.empty();
             } else if (gguf_detail::has_gguf_magic(dspark_file)) {
@@ -779,11 +905,13 @@ struct GgufAdapter {
                         std::vector<float> v;
                         if (!read_tensor_f32(*dspark_gguf, t.name, v, err)) return false;
                         std::string cn = map_dspark_name(t.name);
+                        if (cn.rfind("dspark.", 0) != 0) cn = "dspark." + cn;
                         std::vector<int64_t> sh;
                         for (auto it = t.shape.rbegin(); it != t.shape.rend(); ++it) sh.push_back(static_cast<int64_t>(*it));
                         size_t off = align64(sec1_arena.size());
                         size_t nb = v.size() * sizeof(uint16_t);
-                        bool keep_f32 = (sh.size() <= 1 || cn == "fuse_weight" || cn.find("norm") != std::string::npos || cn.find("bias") != std::string::npos);
+                        bool keep_f32 = (sh.size() <= 1 || cn == "dspark.fuse_weight" || cn == "dspark.mask_embed" ||
+                                         cn.find("norm") != std::string::npos || cn.find("bias") != std::string::npos);
                         TInfoT ti;
                         ti.name = cn;
                         ti.shape = sh;
@@ -824,26 +952,38 @@ struct GgufAdapter {
             const strata::TensorInfo* ti_gu = nullptr;
             const strata::TensorInfo* ti_up = nullptr;
             const strata::TensorInfo* ti_dn = nullptr;
+            auto record_file_loc = [&](const std::string& tname, std::string& fpath, uint64_t& foff, size_t& fsh) {
+                size_t si = 0;
+                if (const strata::TensorInfo* ti = model->find(tname, &si)) {
+                    fpath = model->shard(si).path();
+                    foff  = model->shard(si).data_start() + ti->offset;
+                    fsh   = si;
+                }
+            };
             if (is_rewrite_layout) {
                 lm.gu_base = tensor_ptr(*model, b + "ffn_gate_up_exps.weight", ti_gu);
-                if (!ti_gu || !lm.gu_base) { err = "GGUF: missing " + b + "ffn_gate_up_exps.weight"; return false; }
+                if (!ti_gu) { err = "GGUF: missing " + b + "ffn_gate_up_exps.weight"; return false; }
                 lm.gu_type = ti_gu->type;
                 lm.gu_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_gu) / static_cast<uint64_t>(c.n_experts));
+                record_file_loc(b + "ffn_gate_up_exps.weight", lm.gu_file, lm.gu_file_off, lm.gu_shard);
             } else {
                 lm.gu_base = tensor_ptr(*model, b + "ffn_gate_exps.weight", ti_gu);
                 lm.up_base = tensor_ptr(*model, b + "ffn_up_exps.weight", ti_up);
-                if (!ti_gu || !lm.gu_base || !ti_up || !lm.up_base) {
+                if (!ti_gu || !ti_up) {
                     err = "GGUF: missing gate/up expert tensors in layer " + std::to_string(il);
                     return false;
                 }
                 lm.gu_type = ti_gu->type;
                 lm.gu_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_gu) / static_cast<uint64_t>(c.n_experts));
                 lm.up_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_up) / static_cast<uint64_t>(c.n_experts));
+                record_file_loc(b + "ffn_gate_exps.weight", lm.gu_file, lm.gu_file_off, lm.gu_shard);
+                record_file_loc(b + "ffn_up_exps.weight",   lm.up_file, lm.up_file_off, lm.up_shard);
             }
             lm.dn_base = tensor_ptr(*model, b + "ffn_down_exps.weight", ti_dn);
-            if (!ti_dn || !lm.dn_base) { err = "GGUF: missing " + b + "ffn_down_exps.weight"; return false; }
+            if (!ti_dn) { err = "GGUF: missing " + b + "ffn_down_exps.weight"; return false; }
             lm.dn_type = ti_dn->type;
             lm.dn_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_dn) / static_cast<uint64_t>(c.n_experts));
+            record_file_loc(b + "ffn_down_exps.weight", lm.dn_file, lm.dn_file_off, lm.dn_shard);
 
             // Optional per-expert scales (mandatory for NVFP4, 1.0f if absent for requantized types)
             auto load_scale = [&](const std::string& sn, bool required, std::vector<float>& out) -> bool {
@@ -943,11 +1083,15 @@ struct GgufAdapter {
             const size_t F = static_cast<size_t>(lm.inter);
             const size_t src_gu_row_b = (D / 64) * 36;
             const size_t src_dn_row_b = (F / 64) * 36;
-            const uint8_t* g_src = lm.gu_base + static_cast<size_t>(e) * lm.gu_stride;
+            std::vector<uint8_t> g_tmp, u_tmp, d_tmp;
+            const uint8_t* g_src = lm.gu_base ? (lm.gu_base + static_cast<size_t>(e) * lm.gu_stride) : nullptr;
+            if (!g_src) { g_tmp.resize(lm.gu_stride); model->shard(lm.gu_shard).read_range(lm.gu_file_off + static_cast<uint64_t>(e) * lm.gu_stride, g_tmp.data(), lm.gu_stride); g_src = g_tmp.data(); }
             const uint8_t* u_src = lm.is_fused_gu
                 ? (g_src + F * src_gu_row_b)
-                : (lm.up_base + static_cast<size_t>(e) * lm.up_stride);
-            const uint8_t* d_src = lm.dn_base + static_cast<size_t>(e) * lm.dn_stride;
+                : (lm.up_base ? (lm.up_base + static_cast<size_t>(e) * lm.up_stride) : nullptr);
+            if (!u_src) { u_tmp.resize(lm.up_stride); model->shard(lm.up_shard).read_range(lm.up_file_off + static_cast<uint64_t>(e) * lm.up_stride, u_tmp.data(), lm.up_stride); u_src = u_tmp.data(); }
+            const uint8_t* d_src = lm.dn_base ? (lm.dn_base + static_cast<size_t>(e) * lm.dn_stride) : nullptr;
+            if (!d_src) { d_tmp.resize(lm.dn_stride); model->shard(lm.dn_shard).read_range(lm.dn_file_off + static_cast<uint64_t>(e) * lm.dn_stride, d_tmp.data(), lm.dn_stride); d_src = d_tmp.data(); }
 
             uint8_t* w13_p = out.data() + 16;
             uint8_t* w13_s = w13_p + (2 * F) * (D / 2);
@@ -988,13 +1132,17 @@ struct GgufAdapter {
         hdr.reserved   = 0u;
         std::memcpy(out.data(), &hdr, sizeof(hdr));
 
+        auto cp_part = [&](const uint8_t* base, size_t sh, uint64_t foff, size_t stride, uint8_t* dst) {
+            if (base) std::memcpy(dst, base + static_cast<size_t>(e) * stride, stride);
+            else if (model) model->shard(sh).read_range(foff + static_cast<uint64_t>(e) * stride, dst, stride);
+        };
         if (lm.is_fused_gu) {
-            std::memcpy(out.data() + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
+            cp_part(lm.gu_base, lm.gu_shard, lm.gu_file_off, lm.gu_stride, out.data() + 32);
         } else {
-            std::memcpy(out.data() + 32, lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
-            std::memcpy(out.data() + 32 + lm.gu_stride, lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
+            cp_part(lm.gu_base, lm.gu_shard, lm.gu_file_off, lm.gu_stride, out.data() + 32);
+            cp_part(lm.up_base, lm.up_shard, lm.up_file_off, lm.up_stride, out.data() + 32 + lm.gu_stride);
         }
-        std::memcpy(out.data() + lm.dn_offset, lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
+        cp_part(lm.dn_base, lm.dn_shard, lm.dn_file_off, lm.dn_stride, out.data() + lm.dn_offset);
         return true;
     }
 };

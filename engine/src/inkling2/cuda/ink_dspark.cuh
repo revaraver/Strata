@@ -1054,7 +1054,21 @@ struct InkDSpark {
     int max_ctx = 4096;
     int K_cand = 256;  // reduced-vocab L2-cached candidate pool for Markov RNN
 
-    // Context KV cache for 3 DSpark layers (layers 0 & 2 = compact SWA-1025 rings; layer 1 = elastic global!) + compact f_rnn ring!
+    // Multi-slot Context KV cache for 3 DSpark layers (up to 8 slots, each with its own SWA-1025 + elastic global KV + f_rnn + CUDA Graphs!)
+    static constexpr int kMaxDsparkSlots = 8;
+    struct SlotCtx {
+        int ctx_cap[3] = {0, 0, 0};
+        __half* d_ctx_k[3] = {};
+        __half* d_ctx_v[3] = {};
+        float*  d_f_rnn = nullptr;
+        cudaGraphExec_t draft_graph = nullptr;
+        cudaGraphExec_t beam_graph = nullptr;
+        int beam_graph_w = 0;
+    };
+    int n_slots = 1;
+    int active_slot = 0;
+    SlotCtx slot_ctxs[kMaxDsparkSlots]{};
+
     int ctx_cap[3] = {0, 0, 0};
     int frnn_cap = 64;
     __half* d_ctx_k[3] = {};
@@ -1122,35 +1136,72 @@ struct InkDSpark {
 
     InkDSpark(InkCudaRunner& runner) : r(runner), m(runner.m) {}
 
+    void save_active_slot() {
+        if (active_slot < 0 || active_slot >= n_slots) return;
+        auto& sc = slot_ctxs[active_slot];
+        for (int il = 0; il < 3; ++il) {
+            sc.ctx_cap[il] = ctx_cap[il];
+            sc.d_ctx_k[il] = d_ctx_k[il];
+            sc.d_ctx_v[il] = d_ctx_v[il];
+        }
+        sc.d_f_rnn      = d_f_rnn;
+        sc.draft_graph  = draft_graph;
+        sc.beam_graph   = beam_graph;
+        sc.beam_graph_w = beam_graph_w;
+    }
+
+    bool select_slot(int s) {
+        if (!ready || s < 0 || s >= n_slots) return false;
+        if (s == active_slot) return true;
+        save_active_slot();
+        active_slot = s;
+        const auto& sc = slot_ctxs[s];
+        for (int il = 0; il < 3; ++il) {
+            ctx_cap[il] = sc.ctx_cap[il];
+            d_ctx_k[il] = sc.d_ctx_k[il];
+            d_ctx_v[il] = sc.d_ctx_v[il];
+        }
+        d_f_rnn      = sc.d_f_rnn;
+        draft_graph  = sc.draft_graph;
+        beam_graph   = sc.beam_graph;
+        beam_graph_w = sc.beam_graph_w;
+        return true;
+    }
+
     void init(int ctx, int k_cand = 512, int init_glob_ctx = 0) {
         if (!m.man.has_dspark) return;
         max_ctx = ctx;
         K_cand = k_cand;
+        n_slots = std::max(1, std::min(kMaxDsparkSlots, r.max_slots));
+        active_slot = 0;
         const int swa_cap = std::min(max_ctx, m.man.c.dspark_swa_win + std::max(r.max_batch, 64));
         const int glob_init = (init_glob_ctx > 0) ? std::min(max_ctx, std::max(256, init_glob_ctx)) : std::min(max_ctx, 8192);
         frnn_cap = std::max(64, r.max_batch + 32);
 
         // Pre-check free VRAM so DSpark NEVER crashes with CUDA error 2 (exit 3) on tight 4-16 GB GPUs!
-        // Shrink initial global DSpark KV cap (8192 -> 2048 -> 512) before giving up (#6633)!
+        // Shrink initial global DSpark KV cap (8192 -> 2048 -> 512) or slot count before giving up (#6633)!
         int eff_glob_init = glob_init;
         {
             size_t vf = 0, vt = 0;
             if (ink_cuda_mem_info(&vf, &vt) == cudaSuccess) {
-                auto calc_need = [&](int gcap) -> size_t {
+                auto calc_need = [&](int gcap, int ns) -> size_t {
                     size_t kv_need = 0;
                     for (int il = 0; il < 3; ++il) {
                         const int c = (m.man.c.dspark_is_swa[il] != 0) ? swa_cap : gcap;
                         kv_need += (size_t)c * kInkKVHeads * kInkHeadDim * 4;
                     }
-                    return kv_need + (size_t)frnn_cap * kInkHidden * 4 + (80ull << 20);
+                    return (size_t)ns * (kv_need + (size_t)frnn_cap * kInkHidden * 4) + (80ull << 20);
                 };
-                if (vf < calc_need(eff_glob_init) + (96ull << 20) && eff_glob_init > 2048) {
+                if (vf < calc_need(eff_glob_init, n_slots) + (512ull << 20) && eff_glob_init > 2048) {
                     eff_glob_init = 2048;
                 }
-                if (vf < calc_need(eff_glob_init) + (96ull << 20) && eff_glob_init > 512) {
+                if (vf < calc_need(eff_glob_init, n_slots) + (256ull << 20) && n_slots > 1) {
+                    n_slots = 1;
+                }
+                if (vf < calc_need(eff_glob_init, n_slots) + (96ull << 20) && eff_glob_init > 512) {
                     eff_glob_init = 512;
                 }
-                const size_t base_need = calc_need(eff_glob_init);
+                const size_t base_need = calc_need(eff_glob_init, n_slots);
                 if (vf < base_need + (64ull << 20)) {
                     std::fprintf(stderr, "[InkCUDA] Skipping DSpark drafter: tight VRAM (%.0f MiB free < %.0f MiB needed)\n",
                                  (double)vf / 1048576.0, (double)(base_need + (64ull << 20)) / 1048576.0);
@@ -1159,12 +1210,21 @@ struct InkDSpark {
                 }
             }
         }
-        for (int il = 0; il < 3; ++il) {
-            ctx_cap[il] = (m.man.c.dspark_is_swa[il] != 0) ? swa_cap : eff_glob_init;
-            d_ctx_k[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
-            d_ctx_v[il] = dalloc<__half>((size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim);
+        for (int s = 0; s < n_slots; ++s) {
+            slot_ctxs[s] = SlotCtx{};
+            for (int il = 0; il < 3; ++il) {
+                slot_ctxs[s].ctx_cap[il] = (m.man.c.dspark_is_swa[il] != 0) ? swa_cap : eff_glob_init;
+                slot_ctxs[s].d_ctx_k[il] = dalloc<__half>((size_t)slot_ctxs[s].ctx_cap[il] * kInkKVHeads * kInkHeadDim);
+                slot_ctxs[s].d_ctx_v[il] = dalloc<__half>((size_t)slot_ctxs[s].ctx_cap[il] * kInkKVHeads * kInkHeadDim);
+            }
+            slot_ctxs[s].d_f_rnn = dalloc<float>((size_t)frnn_cap * kInkHidden);
         }
-        d_f_rnn = dalloc<float>((size_t)frnn_cap * kInkHidden);
+        for (int il = 0; il < 3; ++il) {
+            ctx_cap[il] = slot_ctxs[0].ctx_cap[il];
+            d_ctx_k[il] = slot_ctxs[0].d_ctx_k[il];
+            d_ctx_v[il] = slot_ctxs[0].d_ctx_v[il];
+        }
+        d_f_rnn = slot_ctxs[0].d_f_rnn;
 
         const int B = kInkDsparkBlock;  // 8
         d_cur         = dalloc<float>(B * kInkHidden);
@@ -1344,6 +1404,7 @@ struct InkDSpark {
                     if (ui.fmt == FMT_S5_K)      k_ink_sk_to_bf16<FMT_S5_K><<<dg, 256, 0, r.st>>>(W, dst_b, V_rows, kInkHidden);
                     else if (ui.fmt == FMT_S6_K) k_ink_sk_to_bf16<FMT_S6_K><<<dg, 256, 0, r.st>>>(W, dst_b, V_rows, kInkHidden);
                     else if (ui.fmt == FMT_S8_K) k_ink_sk_to_bf16<FMT_S8_K><<<dg, 256, 0, r.st>>>(W, dst_b, V_rows, kInkHidden);
+                    else if (ui.fmt == FMT_Q8_0_PLANAR) k_ink_q8_0_planar_to_bf16<<<dim3(((kInkHidden >> 2) + 255) / 256, V_rows), 256, 0, r.st>>>(W, dst_b, V_rows, kInkHidden, 0, (int)ui.rows());
                     else                         k_ink_q8row_to_bf16<<<dg, 256, 0, r.st>>>(W, dst_b, V_rows, kInkHidden);
                     k_ink_bf16_to_fp16<<<((size_t)V_rows * kInkHidden + 255) / 256, 256, 0, r.st>>>(
                         dst_b, d_unembed_fp16, (size_t)V_rows * kInkHidden);
@@ -1428,6 +1489,7 @@ struct InkDSpark {
         if (grew) {
             if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
             if (beam_graph)  { cudaGraphExecDestroy(beam_graph);  beam_graph = nullptr; beam_graph_w = 0; }
+            save_active_slot();
         }
         return true;
     }
@@ -1692,10 +1754,11 @@ struct InkDSpark {
     }
 
     // Draft True W=2..4 Multi-Branch Bayes-Optimal Connected Tree (M <= 16..32 nodes, CUDA Graph captured!)
-    // When adaptive_moe_ratio > 0, dynamically picks M* in {4, 6, 8, 10, 12, 16} maximizing E[emit(M)] / (1 + ratio*(1-(15/16)^M))!
-    void draft_beam_tree(int32_t anchor_tok, int apos, int beam_w, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio = 0.0f) {
+    // When adaptive_moe_ratio > 0, dynamically picks M* in {1, 2, 3, 4, 5, 6, 8, 10, 12} maximizing calibrated E[emit(M)] / cost(M)!
+    void draft_beam_tree(int32_t anchor_tok, int apos, int beam_w, int max_nodes, InkTreeSpec& out_tree,
+                         float adaptive_moe_ratio = 0.0f, float prob_cal = 1.0f, float* out_exp_acc = nullptr) {
         beam_w = std::max(1, std::min(kInkMaxBeam, beam_w));
-        max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
+        max_nodes = std::max(1, std::min(r.tree_cap, max_nodes));
         const int B = kInkDsparkBlock;  // 8
         h_meta_pin[0] = anchor_tok;
         h_meta_pin[1] = apos;
@@ -1750,27 +1813,37 @@ struct InkDSpark {
         });
 
         int want = std::min(max_nodes, cnt);
+        double chosen_exp_acc = 0.0;
         if (adaptive_moe_ratio > 0.0f) {
-            // Exact Sparse-MoE Bayes-Optimal Dynamic Tree Sizing across cached CUDA Graph buckets {3, 4, 5, 6, 8, 10, 12}!
-            static constexpr int kBuckets[] = {3, 4, 5, 6, 8, 10, 12, 16};
+            // Exact Sparse-MoE Bayes-Optimal Dynamic Tree Sizing across {1, 2, 3, 4, 5, 6, 8, 10, 12}:
+            // M=1 early-exits tree verify whenever calibrated draft gain cannot beat pure M=1 decode!
+            static constexpr int kBuckets[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16};
+            const double cal = std::max(0.15, std::min(1.25, (double)prob_cal));
+            double pref_raw[kInkBeamPoolCap + 1];
             double pref_p[kInkBeamPoolCap + 1];
+            pref_raw[0] = 0.0;
             pref_p[0] = 1.0;  // root always emits 1 token
             for (int i = 0; i < n_cand; ++i) {
                 const float lp = h_pool_logp[ord[i]];
-                pref_p[i + 1] = pref_p[i] + ((lp > -20.0f) ? std::exp((double)lp) : 0.0);
+                const double p_raw = (lp > -20.0f) ? std::exp((double)lp) : 0.0;
+                pref_raw[i + 1] = pref_raw[i] + p_raw;
+                pref_p[i + 1]   = pref_p[i] + std::min(1.0, p_raw * cal);
             }
             double best_rate = -1.0;
-            int best_m = std::min(3, cnt);
+            int best_m = 1;
             for (int mb : kBuckets) {
                 if (mb > max_nodes || mb > cnt) continue;
                 const double e_tok = pref_p[mb - 1];
                 const double exp_frac = 1.0 - std::pow(15.0 / 16.0, (double)mb);
-                const double cost = 1.0 + (double)adaptive_moe_ratio * exp_frac;
+                const double overhead = (mb == 1) ? 0.0 : 0.04;
+                const double cost = 1.0 + overhead + (double)adaptive_moe_ratio * exp_frac;
                 const double rate = e_tok / cost;
                 if (rate > best_rate) { best_rate = rate; best_m = mb; }
             }
             want = best_m;
+            chosen_exp_acc = pref_raw[want - 1];
         }
+        if (out_exp_acc) *out_exp_acc = (float)chosen_exp_acc;
 
         uint8_t keep[kInkBeamPoolCap] = {};
         keep[0] = 1;
@@ -1802,17 +1875,25 @@ struct InkDSpark {
     }
 
     void free_all() {
-        if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
-        if (beam_graph)  { cudaGraphExecDestroy(beam_graph);  beam_graph = nullptr; beam_graph_w = 0; }
+        save_active_slot();
+        for (int s = 0; s < n_slots; ++s) {
+            auto& sc = slot_ctxs[s];
+            if (sc.draft_graph) { cudaGraphExecDestroy(sc.draft_graph); sc.draft_graph = nullptr; }
+            if (sc.beam_graph)  { cudaGraphExecDestroy(sc.beam_graph);  sc.beam_graph = nullptr; sc.beam_graph_w = 0; }
+            for (int il = 0; il < 3; ++il) {
+                if (sc.d_ctx_k[il]) { cudaFree(sc.d_ctx_k[il]); sc.d_ctx_k[il] = nullptr; }
+                if (sc.d_ctx_v[il]) { cudaFree(sc.d_ctx_v[il]); sc.d_ctx_v[il] = nullptr; }
+            }
+            if (sc.d_f_rnn) { cudaFree(sc.d_f_rnn); sc.d_f_rnn = nullptr; }
+        }
+        draft_graph = nullptr; beam_graph = nullptr; beam_graph_w = 0;
+        for (int il = 0; il < 3; ++il) { d_ctx_k[il] = nullptr; d_ctx_v[il] = nullptr; }
+        d_f_rnn = nullptr;
         bf16_cache.clear();
         if (d_bf16_pool) { cudaFree(d_bf16_pool); d_bf16_pool = nullptr; }
         if (d_unembed_fp16) { cudaFree(d_unembed_fp16); d_unembed_fp16 = nullptr; }
-        for (int il = 0; il < 3; ++il) {
-            if (d_ctx_k[il]) { cudaFree(d_ctx_k[il]); d_ctx_k[il] = nullptr; }
-            if (d_ctx_v[il]) { cudaFree(d_ctx_v[il]); d_ctx_v[il] = nullptr; }
-        }
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        fr(d_f_rnn); fr(d_cur); fr(d_h); fr(d_q); fr(d_k); fr(d_v); fr(d_qkv_fused); fr(d_gu_fused); fr(d_attn_out);
+        fr(d_cur); fr(d_h); fr(d_q); fr(d_k); fr(d_v); fr(d_qkv_fused); fr(d_gu_fused); fr(d_attn_out);
         fr(d_proj); fr(d_g); fr(d_u); fr(d_act); fr(d_ctx_tmp); fr(d_kc_tmp); fr(d_vc_tmp); fr(d_kv_ctx_fused);
         fr(d_base_logits); fr(d_cand_ids); fr(d_cand_base); fr(d_top_tmp_ids); fr(d_top_tmp_vals); fr(d_h_q8); fr(d_h_sc); fr(d_cand_scores);
         fr(d_rnn_state); fr(d_rnn_joint); fr(d_rnn_proj); fr(d_rnn_lat);

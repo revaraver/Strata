@@ -2158,6 +2158,10 @@ class StrataEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in EOS_IDS):
+                            if getattr(self, "inkling_engine", False) and self.batch > 0:
+                                with self.slot_cv:
+                                    self.slot_held[0] = list(ids) + (out[:-1] if out else [])
+                                    self.slot_used[0] = time.time()
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -2477,7 +2481,11 @@ class StrataEngine:
     SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
     SIDE_REQUEST_MIN = 2048  # #6463: protect large parked conversations (>= this many tokens) from tiny side-request eviction
     BRANCH_BOUNDARY_MIN = 8192   # the engine's message-boundary checkpoint (STRATA_CACHE_MESSAGE_BOUNDARY) starts at this many tokens
-    TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
+    TURN_ID = 248045        # <|im_start|>: Qwen default --turn-token
+    INKLING_TURN_ID = 200001  # <|message_model|>: Inkling-2-Mini turn boundary token
+
+    def _turn_id(self) -> int:
+        return self.INKLING_TURN_ID if getattr(self, "inkling_engine", False) else self.TURN_ID
 
     def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
         """How many leading tokens slot b's held stream and the prompt share (slice compares: streams reach 100k
@@ -2506,10 +2514,11 @@ class StrataEngine:
             return 0
         if len(h) < len(prompt) and prompt[:len(h)] == h:
             return len(h)
-        if self.TURN_ID not in h:
+        tid = self._turn_id()
+        if tid not in h:
             return 0
         lo = self._slot_agree(b, prompt, agreed)
-        last = len(h) - 1 - h[::-1].index(self.TURN_ID)
+        last = len(h) - 1 - h[::-1].index(tid)
         if 0 < last < len(prompt) and last <= lo:
             return last
         # a branch: the same history with the last question replaced agrees with the held stream only up to an
@@ -2520,9 +2529,9 @@ class StrataEngine:
         if i < self.BRANCH_BOUNDARY_MIN:
             return 0
         window = h[self.BRANCH_BOUNDARY_MIN:i + 1]
-        if self.TURN_ID not in window:
+        if tid not in window:
             return 0
-        i -= window[::-1].index(self.TURN_ID)
+        i -= window[::-1].index(tid)
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
         if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
@@ -5838,8 +5847,9 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
-        budget = self.reasoning_budget(sampling) if thinking else None
-        if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
+        # Inkling-2-Mini has no thinking mode: never apply Qwen reasoning budget/hold caps from shared-profiles (e.g. strata_4096)!
+        budget = None if self.inkling else (self.reasoning_budget(sampling) if thinking else None)
+        if thinking and not self.inkling and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
             # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave

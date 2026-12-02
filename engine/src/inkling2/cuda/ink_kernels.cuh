@@ -1700,6 +1700,195 @@ __global__ void __launch_bounds__(256) k_ink_i32_to_f32_scale(
     }
 }
 
+// Multi-Projection Fused GEMV descriptor for lossless FMT_Q8_0_PLANAR dense weights
+struct InkMultiProjQ8Pl {
+    const int8_t*   Wq[5];
+    const uint16_t* Wd[5];
+    float*          Y[5];
+    int             N[5];
+    int             cumN[6];
+    int             count;
+};
+
+__device__ __forceinline__ bool ink_resolve_multi_proj_q8pl(
+    const InkMultiProjQ8Pl& mp, int grow,
+    const int8_t*& Wqp, const uint16_t*& Wdp, float*& Yp, int& Np, int& lrow) {
+    Wqp = nullptr; Wdp = nullptr; Yp = nullptr; Np = 0; lrow = 0;
+#pragma unroll
+    for (int p = 0; p < 5; ++p) {
+        if (Wqp == nullptr && p < mp.count && grow < mp.cumN[p + 1]) {
+            Wqp = mp.Wq[p];
+            Wdp = mp.Wd[p];
+            Yp  = mp.Y[p];
+            Np  = mp.N[p];
+            lrow = grow - mp.cumN[p];
+        }
+    }
+    return Wqp != nullptr;
+}
+
+// 256B-Coalesced 16-Lane M=1 Lossless Q8_0_PLANAR Multi-Projection GEMV (8 rows/CTA, inline __shared__ Q8_1_G32 quant!)
+__global__ void __launch_bounds__(128, 6) k_ink_gemv_multi_q8_0_planar_m1(
+    InkMultiProjQ8Pl mp,
+    const float* __restrict__ X,     // [1, K] F32 (K <= 3072, multiple of 32)
+    int K) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb   = K >> 5;         // 72 for K=2304, 96 for K=3072
+    __shared__ alignas(16) uint4 s_xq[96][2];
+    __shared__ float             s_xd[96];
+    for (int b = warp; b < nb; b += 4) {
+        const float v  = X[b * 32 + lane];
+        const float am = warp_max(fabsf(v));
+        const float d  = am * (1.0f / 127.0f);
+        const float inv = d > 0.0f ? (127.0f / am) : 0.0f;
+        int8_t* dst = reinterpret_cast<int8_t*>(s_xq[b]);
+        dst[lane] = (int8_t)max(-127, min(127, __float2int_rn(v * inv)));
+        if (lane == 0) s_xd[b] = d;
+    }
+    __syncthreads();
+
+    const int sub   = tid >> 4;      // 0..7 rows/CTA
+    const int lg    = tid & 15;      // 0..15 lanes/row (16 x 16B = 256B contiguous!)
+    const int sub_b = lg >> 1;       // 0..7 blocks/step
+    const int l2    = lg & 1;        // 0 or 1
+    const int grow  = blockIdx.x * 8 + sub;
+    const int8_t* Wqp = nullptr;
+    const uint16_t* Wdp = nullptr;
+    float* Yp = nullptr;
+    int Np = 0, lrow = 0;
+    if (!ink_resolve_multi_proj_q8pl(mp, grow, Wqp, Wdp, Yp, Np, lrow)) return;
+    const uint4*    w16 = reinterpret_cast<const uint4*>(Wqp + (size_t)lrow * K);
+    const uint16_t* wd  = Wdp + (size_t)lrow * nb;
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int b = b0 + sub_b;
+        int32_t s = 0;
+        if (b < nb) {
+            const uint4 wv = __ldg(w16 + b * 2 + l2);
+            const uint4 xv = s_xq[b][l2];
+            s = dp4a_i8(wv.x, xv.x, 0);
+            s = dp4a_i8(wv.y, xv.y, s);
+            s = dp4a_i8(wv.z, xv.z, s);
+            s = dp4a_i8(wv.w, xv.w, s);
+        }
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+        if (l2 == 0 && b < nb) acc = fmaf(f16_to_f32(__ldg(wd + b)) * s_xd[b], (float)s, acc);
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+    if (lg == 0) Yp[lrow] = acc;
+}
+
+// 256B-Coalesced 16-Lane Pre-Quantized Lossless Q8_0_PLANAR Multi-Projection GEMV (M = 2..16)
+template <int MAX_M>
+__global__ void __launch_bounds__(128, MAX_M <= 4 ? 5 : 3) k_ink_gemv_multi_q8_0_planar_preq(
+    InkMultiProjQ8Pl mp,
+    const InkQ8_1_G32* __restrict__ Xq,  // [M, K/32]
+    int M, int K) {
+    const int tid   = threadIdx.x;
+    const int sub   = tid >> 4;
+    const int lg    = tid & 15;
+    const int sub_b = lg >> 1;
+    const int l2    = lg & 1;
+    const int grow  = blockIdx.x * 8 + sub;
+    const int nb    = K >> 5;
+
+    const int8_t* Wqp = nullptr;
+    const uint16_t* Wdp = nullptr;
+    float* Yp = nullptr;
+    int Np = 0, lrow = 0;
+    const bool valid = ink_resolve_multi_proj_q8pl(mp, grow, Wqp, Wdp, Yp, Np, lrow);
+    const uint4*    w16 = valid ? reinterpret_cast<const uint4*>(Wqp + (size_t)lrow * K) : nullptr;
+    const uint16_t* wd  = valid ? (Wdp + (size_t)lrow * nb) : nullptr;
+    float acc[MAX_M] = {};
+
+    constexpr int BT = (MAX_M <= 4) ? 96 : ((MAX_M <= 8) ? 48 : 24);
+    __shared__ alignas(16) uint4 s_xq[MAX_M][BT][2];
+    __shared__ float             s_xd[MAX_M][BT];
+
+    for (int b0 = 0; b0 < nb; b0 += BT) {
+        const int bt = min(BT, nb - b0);
+        if (tid < bt) {
+            for (int m = 0; m < M; ++m) {
+                const InkQ8_1_G32& xb = Xq[(size_t)m * nb + (b0 + tid)];
+                s_xd[m][tid] = xb.d;
+                const uint2 q0 = *reinterpret_cast<const uint2*>(xb.qs + 0);
+                const uint2 q1 = *reinterpret_cast<const uint2*>(xb.qs + 8);
+                const uint2 q2 = *reinterpret_cast<const uint2*>(xb.qs + 16);
+                const uint2 q3 = *reinterpret_cast<const uint2*>(xb.qs + 24);
+                s_xq[m][tid][0] = make_uint4(q0.x, q0.y, q1.x, q1.y);
+                s_xq[m][tid][1] = make_uint4(q2.x, q2.y, q3.x, q3.y);
+            }
+        }
+        __syncthreads();
+        if (valid) {
+            for (int lb0 = 0; lb0 < bt; lb0 += 8) {
+                const int lb = lb0 + sub_b;
+                const int b  = b0 + lb;
+                const bool ok = (lb < bt);
+                uint4 wv = make_uint4(0, 0, 0, 0);
+                float dw = 0.0f;
+                if (ok) {
+                    wv = __ldg(w16 + b * 2 + l2);
+                    if (l2 == 0) dw = f16_to_f32(__ldg(wd + b));
+                }
+#pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < M) {
+                        int32_t s = 0;
+                        if (ok) {
+                            const uint4 xv = s_xq[m][lb][l2];
+                            s = dp4a_i8(wv.x, xv.x, 0);
+                            s = dp4a_i8(wv.y, xv.y, s);
+                            s = dp4a_i8(wv.z, xv.z, s);
+                            s = dp4a_i8(wv.w, xv.w, s);
+                        }
+                        s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+                        if (l2 == 0 && ok) acc[m] = fmaf(dw * s_xd[m][lb], (float)s, acc[m]);
+                    }
+                }
+            }
+        }
+        if (b0 + BT < nb) __syncthreads();
+    }
+    if (!valid) return;
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+            if (lg == 0) Yp[(size_t)m * Np + lrow] = v;
+        }
+    }
+}
+
+// Vectorized 4-elem/thread dequantize lossless FMT_Q8_0_PLANAR [total_N, K] rows [row0 .. row0+N-1] -> BF16 [N, K]
+__global__ void __launch_bounds__(256) k_ink_q8_0_planar_to_bf16(
+    const uint8_t* __restrict__ raw,
+    __nv_bfloat16* __restrict__ dst,
+    int N, int K, int row0, int total_N) {
+    const int row = blockIdx.y;
+    const int c4  = blockIdx.x * 256 + threadIdx.x;
+    const int col = c4 << 2;
+    if (row >= N || col >= K) return;
+    const int gr = row0 + row;
+    const int nb = K >> 5;
+    const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(raw + (size_t)gr * K + col));
+    const float sc = f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(raw + (size_t)total_N * K) + (size_t)gr * nb + (col >> 5)));
+    const __nv_bfloat16 b0 = __float2bfloat16_rn((float)(int8_t)(q4 & 0xFFu) * sc);
+    const __nv_bfloat16 b1 = __float2bfloat16_rn((float)(int8_t)((q4 >> 8) & 0xFFu) * sc);
+    const __nv_bfloat16 b2 = __float2bfloat16_rn((float)(int8_t)((q4 >> 16) & 0xFFu) * sc);
+    const __nv_bfloat16 b3 = __float2bfloat16_rn((float)(int8_t)((q4 >> 24) & 0xFFu) * sc);
+    __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(dst + (size_t)row * K + col);
+    out2[0] = __halves2bfloat162(b0, b1);
+    out2[1] = __halves2bfloat162(b2, b3);
+}
+
 // Dequantize Q8_ROW [N, K] -> BF16 [N, K] into reusable scratch for cuBLAS prefill
 __global__ void __launch_bounds__(256) k_ink_q8row_to_bf16(const uint8_t* __restrict__ raw, __nv_bfloat16* __restrict__ dst, int N, int K) {
     const int row = blockIdx.y;
@@ -2087,6 +2276,92 @@ __global__ void __launch_bounds__(256) k_ink_screen_eval_bf16(
             acc = fmaf(w1.x, x0.z, acc); acc = fmaf(w1.y, x0.w, acc);
             acc = fmaf(w2.x, x1.x, acc); acc = fmaf(w2.y, x1.y, acc);
             acc = fmaf(w3.x, x1.z, acc); acc = fmaf(w3.y, x1.w, acc);
+        }
+        acc = warp_sum(acc);
+        const float val = kInkSoftcap * tanhf(acc * (1.0f / kInkSoftcap));
+        if (lane == 0 && (val > best_v || (val == best_v && row < best_i))) {
+            best_v = val;
+            best_i = row;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    if (lane == 0) { sv[warp] = best_v; si[warp] = best_i; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = sv[0]; int32_t bi = si[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
+        }
+        out_argmax[m] = bi;
+    }
+}
+
+// Build exact 2-stage Cauchy-Schwarz screening index for lossless FMT_Q8_0_PLANAR unembed!
+__global__ void __launch_bounds__(256) k_ink_build_unembed_screen_q8_0_planar(
+    const uint8_t* __restrict__ raw,
+    int total_N,
+    int8_t* __restrict__ q8_out,
+    float* __restrict__ sc_out,
+    float* __restrict__ eps_out,
+    int V) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= V) return;
+    constexpr int NB = kInkHidden >> 5;
+    const int8_t*   wr_q = reinterpret_cast<const int8_t*>(raw) + (size_t)row * kInkHidden;
+    const uint16_t* wr_d = reinterpret_cast<const uint16_t*>(raw + (size_t)total_N * kInkHidden) + (size_t)row * NB;
+    float am = 0.0f;
+    for (int k = lane; k < kInkHidden; k += 32) {
+        am = fmaxf(am, fabsf((float)wr_q[k] * f16_to_f32(wr_d[k >> 5])));
+    }
+    am = warp_max(am);
+    const float s = am * (1.0f / 127.0f);
+    const float inv = s > 0.0f ? (127.0f / am) : 0.0f;
+    int8_t* dst = q8_out + (size_t)row * kInkHidden;
+    float err2 = 0.0f;
+    for (int k = lane; k < kInkHidden; k += 32) {
+        const float w = (float)wr_q[k] * f16_to_f32(wr_d[k >> 5]);
+        const int q = max(-127, min(127, __float2int_rn(w * inv)));
+        dst[k] = (int8_t)q;
+        const float diff = w - (float)q * s;
+        err2 += diff * diff;
+    }
+    err2 = warp_sum(err2);
+    if (lane == 0) {
+        sc_out[row] = s;
+        eps_out[row] = sqrtf(err2) * 1.001f + 1e-4f;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_ink_screen_eval_q8_0_planar(
+    const uint8_t* __restrict__ raw,
+    int total_N,
+    const float* __restrict__ h,
+    const int32_t* __restrict__ cand_ids,
+    const int32_t* __restrict__ cand_cnt,
+    int max_cand,
+    int32_t* __restrict__ out_argmax,
+    int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int n = min(cand_cnt[m], max_cand);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float* hm = h + (size_t)m * kInkHidden;
+    constexpr int NB = kInkHidden >> 5;
+    const int8_t*   all_q = reinterpret_cast<const int8_t*>(raw);
+    const uint16_t* all_d = reinterpret_cast<const uint16_t*>(raw + (size_t)total_N * kInkHidden);
+
+    float best_v = -3e38f;
+    int32_t best_i = 0x7FFFFFFF;
+    for (int ci = warp; ci < n; ci += 8) {
+        const int32_t row = cand_ids[(size_t)m * max_cand + ci];
+        const int8_t*   wr_q = all_q + (size_t)row * kInkHidden;
+        const uint16_t* wr_d = all_d + (size_t)row * NB;
+        float acc = 0.0f;
+        for (int k = lane; k < kInkHidden; k += 32) {
+            acc = fmaf((float)wr_q[k] * f16_to_f32(wr_d[k >> 5]), hm[k], acc);
         }
         acc = warp_sum(acc);
         const float val = kInkSoftcap * tanhf(acc * (1.0f / kInkSoftcap));

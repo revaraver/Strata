@@ -189,7 +189,8 @@ class InklingDialect:
         if not chunk:
             return
         if self.state == "think":
-            # Inkling-2-Mini has no thinking mode (off / "none" only): silently discard any raw <|content_thinking|> span.
+            # Emit thinking tokens on the reasoning channel so tool-enabled / abliterated models never drop tokens or stall /status!
+            out.append(("reasoning", chunk))
             return
         elif self.state in ("idle", "text"):
             out.append(("content", chunk))

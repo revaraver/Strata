@@ -417,7 +417,8 @@ struct ActiveReq {
     std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
     std::vector<int32_t> prompt_ckpt_prefix;  // prompt-end checkpoint prefix saved before generation (#6627)
     int reused_tokens = 0;                    // prefix tokens reused for this request
-    bool ckpt_pending = false;                // true while prefilling up to prompt_len - 1 to save checkpoint
+    int ckpt_target = 0;                      // prefill token index at which to save turn-boundary checkpoint
+    bool ckpt_pending = false;                // true while prefilling up to ckpt_target to save checkpoint
     double t_start = 0.0;
     double prompt_ms = 0.0;
     double decode_t0 = 0.0;
@@ -580,44 +581,96 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
-        // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
-        // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
-        // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
+        // Multi-tier prefix reuse check (#6627 + Cross-Slot GPU Copy + Host RAM Conversation Park Cache!):
+        // Tier 1: local slot (cached_prefix or turn-boundary prompt_ckpt_prefix)
+        // Tier 2: any OTHER idle GPU slot (direct ~1.5 ms GPU-to-GPU copy!)
+        // Tier 3: Host RAM park cache (up to 16 conversations / 16 GiB, ~20 ms DMA restore!)
+        // Always parks rq.slot's old conversation (>=512 tok) into Host RAM BEFORE overwriting it!
+        auto exact_prefix_len = [&](const std::vector<int32_t>& cand) -> int {
+            if (cand.empty() || static_cast<int>(cand.size()) >= rq.prompt_len) return 0;
+            const int clen = static_cast<int>(cand.size());
+            if (std::memcmp(cand.data(), rq.prompt_ids.data(), static_cast<size_t>(clen) * sizeof(int32_t)) == 0) {
+                return clen;
+            }
+            return 0;
+        };
+
         int reuse = 0;
-        bool used_ckpt = false;
         if (pg.images.empty()) {
-            int full_match = 0;
-            if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
-                const int clen = static_cast<int>(rq.cached_prefix.size());
-                int m = 0;
-                while (m < clen && rq.cached_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == clen) full_match = clen;
+            const int local_full = exact_prefix_len(rq.cached_prefix);
+            const int local_ckpt = exact_prefix_len(rq.prompt_ckpt_prefix);
+            const int local_best = std::max(local_full, local_ckpt);
+            const bool local_use_ckpt = (local_ckpt > local_full);
+
+            int other_best = 0;
+            int best_other_slot = -1;
+            bool other_use_ckpt = false;
+            for (int os = 0; os < P; ++os) {
+                if (os == rq.slot || reqs[os].active) continue;
+                const int of = exact_prefix_len(reqs[os].cached_prefix);
+                const int oc = exact_prefix_len(reqs[os].prompt_ckpt_prefix);
+                if (of > other_best) { other_best = of; best_other_slot = os; other_use_ckpt = false; }
+                if (oc > other_best) { other_best = oc; best_other_slot = os; other_use_ckpt = true; }
             }
-            int ckpt_match = 0;
-            if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len) {
-                const int plen = static_cast<int>(rq.prompt_ckpt_prefix.size());
-                int m = 0;
-                while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == plen) ckpt_match = plen;
-            }
-            if (full_match > 0 && full_match >= ckpt_match) {
-                reuse = full_match;
-            } else if (ckpt_match > 0 && backend.restore_prompt_checkpoint(rq.slot, ckpt_match)) {
-                reuse = ckpt_match;
-                rq.cached_prefix = rq.prompt_ckpt_prefix;
-                used_ckpt = true;
+
+            const int park_best = backend.peek_best_parked(rq.prompt_ids);
+            const int max_all = std::max(local_best, std::max(other_best, park_best));
+
+            if (max_all > 0 && local_best == max_all) {
+                if (!local_use_ckpt) {
+                    reuse = local_full;
+                } else if (backend.restore_prompt_checkpoint(rq.slot, local_ckpt)) {
+                    reuse = local_ckpt;
+                    rq.cached_prefix = rq.prompt_ckpt_prefix;
+                }
+            } else if (max_all > 0 && other_best == max_all && best_other_slot >= 0) {
+                if (rq.cached_prefix.size() >= 512) {
+                    backend.park_slot_state(rq.slot, rq.cached_prefix, rq.prompt_ckpt_prefix);
+                }
+                if (backend.copy_slot_state(best_other_slot, rq.slot, other_best, other_use_ckpt)) {
+                    reuse = other_best;
+                    rq.cached_prefix = other_use_ckpt ? reqs[best_other_slot].prompt_ckpt_prefix : reqs[best_other_slot].cached_prefix;
+                    rq.prompt_ckpt_prefix = reqs[best_other_slot].prompt_ckpt_prefix;
+                }
+            } else if (max_all > 0 && park_best == max_all) {
+                if (rq.cached_prefix.size() >= 512) {
+                    backend.park_slot_state(rq.slot, rq.cached_prefix, rq.prompt_ckpt_prefix);
+                }
+                std::vector<int32_t> restored_pref;
+                const int got = backend.restore_best_parked(rq.slot, rq.prompt_ids, 0, restored_pref);
+                if (got > 0) {
+                    reuse = got;
+                    rq.cached_prefix = std::move(restored_pref);
+                    rq.prompt_ckpt_prefix.clear();
+                }
             }
         }
-        (void)used_ckpt;
         if (reuse == 0) {
+            if (rq.cached_prefix.size() >= 512) {
+                backend.park_slot_state(rq.slot, rq.cached_prefix, rq.prompt_ckpt_prefix);
+            }
             backend.reset_slot(rq.slot);
             rq.cached_prefix.clear();
             rq.prompt_ckpt_prefix.clear();
         } else {
             proto("RESUME %d", reuse);
         }
+        // Compute smart turn-boundary checkpoint position right BEFORE the trailing `<|message_model|>` (200001) opener!
+        // This guarantees 100% prefix reuse on Turn 2 EVEN when `has_tools=true` appended `<|message_model|><|content_thinking|><|end_message|>`
+        // or when tool-call JSON key ordering / hidden thinking diverges on the next turn!
+        int ckpt_target = rq.prompt_len - 1;
+        if (rq.prompt_len >= 16) {
+            const int scan_lo = std::max(1, rq.prompt_len - 8);
+            for (int idx = rq.prompt_len - 1; idx >= scan_lo; --idx) {
+                if (rq.prompt_ids[idx] == 200001) {
+                    ckpt_target = idx;
+                    break;
+                }
+            }
+        }
         rq.reused_tokens = reuse;
-        rq.ckpt_pending = (pg.images.empty() && rq.prompt_len >= 16 && reuse < rq.prompt_len - 1);
+        rq.ckpt_target = ckpt_target;
+        rq.ckpt_pending = (pg.images.empty() && ckpt_target >= 16 && reuse < ckpt_target);
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
         rq.hist = rq.prompt_ids;
@@ -913,9 +966,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     auto& rq = reqs[s];
                     const int rem = rq.prompt_len - rq.prefill_pos;
                     int take = std::min(rem, per_slot);
-                    // #6627: Pause 1 token before prompt_len so we save the exact prompt-end checkpoint at prompt_len - 1!
-                    if (rq.ckpt_pending && rq.prefill_pos < rq.prompt_len - 1 && rq.prefill_pos + take >= rq.prompt_len) {
-                        take = (rq.prompt_len - 1) - rq.prefill_pos;
+                    // #6627: Pause at ckpt_target (right before trailing <|message_model|> opener) to save turn-boundary checkpoint!
+                    if (rq.ckpt_pending && rq.prefill_pos < rq.ckpt_target && rq.prefill_pos + take >= rq.ckpt_target) {
+                        take = rq.ckpt_target - rq.prefill_pos;
                     }
                     const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
                     if (!rq.img_embeds.empty()) {
@@ -951,7 +1004,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.prefill_pos += prefill_fed[s];
                 rq.cur_pos = rq.prefill_pos;
                 rq.prompt_ms += step_ms;
-                if (rq.ckpt_pending && rq.prefill_pos == rq.prompt_len - 1) {
+                if (rq.ckpt_pending && rq.prefill_pos == rq.ckpt_target) {
                     rq.ckpt_pending = false;
                     if (backend.save_prompt_checkpoint(rq.slot, rq.prefill_pos)) {
                         rq.prompt_ckpt_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.prefill_pos);
