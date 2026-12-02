@@ -624,7 +624,7 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
 } // namespace
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool index, std::string& error, bool queued) {
+                          int64_t upto, bool index, std::string& error, bool queued, int64_t skip_upto) {
     Layout lf{}, lt{};
     if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error) ||
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
@@ -634,20 +634,74 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+    // Optional lineage-verified prefix skip: back off by one full page (and one idx_block for pooled) so any
+    // partially shared boundary page/block is always re-copied bit-identically.
+    std::array<size_t, 5> off{0, 0, 0, 0, 0};
+    if (skip_upto > 0) {
+        const int64_t clamped = std::min(skip_upto, upto);
+        const int64_t safe_tok = clamped >= lf.page_size ? ((clamped / lf.page_size) - 1) * lf.page_size : 0;
+        if (safe_tok > 0) {
+            Layout ls{};
+            if (layout(from, g, safe_tok, false, ls, error)) {
+                off[0] = std::min(ls.data, lf.data);
+                off[1] = std::min(ls.value_data, lf.value_data);
+                off[2] = std::min(ls.scales, lf.scales);
+                off[3] = std::min(ls.value_scales, lf.value_scales);
+            } else {
+                error.clear();
+            }
+        }
+        if (index && lf.pooled > 0) {
+            const auto s = strata::kernels::qsa_real_shapes();
+            const int64_t safe_pooled = clamped >= s.idx_block ? (clamped / s.idx_block) - 1 : 0;
+            if (safe_pooled > 0)
+                off[4] = std::min((size_t) safe_pooled * (size_t) g.idx_key_dim * sizeof(float), lf.pooled);
+        }
+    }
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
-    // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
-    // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
-    // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
+    // straight from the source's authoritative pool into the target's (device or mapped host memory).
+    // When STRATA_PARK_HOST_MEMCPY=1 and both states live in pinned host memory (kv_mode != 0), parts 0..3
+    // copy directly via multi-threaded host memcpy instead of slow WDDM cudaMemcpyAsync.
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        if (!sizes[i]) continue;
-        if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-        const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
-        if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+    bool did_cuda_copy = false;
+    if (park_host_memcpy_on() && from.kv_mode != 0 && to.kv_mode != 0) {
+        std::vector<HostCopySpan> host_spans;
+        size_t total_host = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t rem = sizes[i] > off[i] ? sizes[i] - off[i] : 0;
+            if (!rem) continue;
+            if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            host_spans.push_back({static_cast<uint8_t*>(dst[i]) + off[i],
+                                  static_cast<const uint8_t*>(src[i]) + off[i], rem});
+            total_host += rem;
+        }
+        if (total_host >= ((size_t) 4 << 20)) {
+            parallel_host_memcpy(host_spans);
+        } else {
+            for (const auto& sp : host_spans) std::memcpy(sp.dst, sp.src, sp.n);
+        }
+        const size_t rem4 = sizes[4] > off[4] ? sizes[4] - off[4] : 0;
+        if (rem4) {
+            if (!src[4] || !dst[4]) { error = "conversation snapshot: missing state buffer"; return false; }
+            const cudaError_t e = conversation_detail::copy_nonblocking(
+                static_cast<uint8_t*>(dst[4]) + off[4], static_cast<const uint8_t*>(src[4]) + off[4], rem4, queued);
+            if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+            did_cuda_copy = true;
+        }
+    } else {
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            const size_t rem = sizes[i] > off[i] ? sizes[i] - off[i] : 0;
+            if (!rem) continue;
+            if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            const cudaError_t e = conversation_detail::copy_nonblocking(
+                static_cast<uint8_t*>(dst[i]) + off[i], static_cast<const uint8_t*>(src[i]) + off[i], rem, queued);
+            if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+            did_cuda_copy = true;
+        }
     }
-    if (queued && to.kv_mode != 0) {
+    if (queued && did_cuda_copy && to.kv_mode != 0) {
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
