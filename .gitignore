@@ -134,3 +134,5 @@ node_modules/
 /configs/*.sqlite*
 /configs/*.shared-settings.json
 /data/vram_presets.json
+*.dmp
+*.sqlite-*

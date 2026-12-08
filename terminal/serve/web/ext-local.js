@@ -224,8 +224,16 @@
         <div class="vf-vision-row" id="vf-vision-row" hidden>
           <span class="muted small">视觉热切换</span>
           <div class="vf-vision-btns">
-            <button class="st-btn st-btn--secondary" id="vf-vis-0" type="button" title="每次编码完立刻卸载视觉模型（重启默认）">用完即卸</button>
-            <button class="st-btn st-btn--secondary" id="vf-vis-120" type="button" title="临时热切为 120 秒空闲再卸，适合连发多图（不改配置文件默认值）">常驻 120s</button>
+            <button class="st-btn st-btn--secondary" id="vf-vis-0" type="button" title="每次编码完立刻卸载视觉模型，最省显存">用完即卸</button>
+            <button class="st-btn st-btn--secondary" id="vf-vis-120" type="button" title="120 秒空闲后自动卸载，适合连发多图">常驻 120s</button>
+            <button class="st-btn st-btn--secondary" id="vf-vis-keep" type="button" title="立刻加载并常驻显存，仅在点“卸载(休眠)”或“完全卸载”时释放">常驻不卸</button>
+          </div>
+        </div>
+        <div class="vf-vision-row" id="vf-cvec-row" hidden>
+          <span class="muted small">去拒绝破解 (cvec)</span>
+          <div class="vf-vision-btns">
+            <button class="st-btn st-btn--secondary" id="vf-cvec-on" type="button" title="全局热开启正交投影去拒绝（网页 + Magpie 立即生效，重启恢复启动配置默认）">开启</button>
+            <button class="st-btn st-btn--secondary" id="vf-cvec-off" type="button" title="全局热关闭正交投影（恢复 100% 原版无损模型，重启恢复启动配置默认）">关闭</button>
           </div>
         </div>
         <div class="vf-facts" id="vf-facts"></div>
@@ -268,23 +276,103 @@
     card.querySelector("#vf-unload").onclick = () => postVramAction("unload", {});
     card.querySelector("#vf-unload-full").onclick = () => postVramAction("unload?full=1", {});
     const setVisionIdle = async (sec) => {
+      const btns = card.querySelectorAll("#vf-vision-row button");
+      btns.forEach((b) => { b.disabled = true; });
       try {
         const r = await fetch("v1/vision/idle", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ idle_s: sec }) });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) {
           notify("error", "视觉策略切换失败", (j.error && j.error.message) || `HTTP ${r.status}`);
+        } else if (sec < 0) {
+          notify("success", "视觉：常驻不卸",
+            j.loaded_now ? "已立刻加载到显存并常驻（点击休眠/卸载时同步释放）。"
+              : (j.loading_bg ? "当前请求结束后将在后台自动加载并常驻。"
+                : (j.alive ? "当前已在显存常驻，不再自动卸载。" : "已切为常驻不卸（模型唤醒或发图后保持常驻）。")));
         } else {
-          notify("success", sec <= 0 ? "视觉：用完即卸 (0s)" : `视觉：连发常驻 (${sec}s)`,
+          notify("success", sec === 0 ? "视觉：用完即卸 (0s)" : `视觉：连发常驻 (${sec}s)`,
             j.unloaded ? "已立即卸载当前空闲视觉模型。" : "已热生效（不覆盖启动默认配置）。");
         }
       } catch (err) {
         notify("error", "无法连接服务", String(err));
+      } finally {
+        btns.forEach((b) => { b.disabled = false; });
       }
     };
     card.querySelector("#vf-vis-0").onclick = () => setVisionIdle(0);
     card.querySelector("#vf-vis-120").onclick = () => setVisionIdle(120);
+    card.querySelector("#vf-vis-keep").onclick = () => setVisionIdle(-1);
+    card.querySelector("#vf-cvec-on").onclick = () => setCvecEnabled(true);
+    card.querySelector("#vf-cvec-off").onclick = () => setCvecEnabled(false);
     loadPresetsFromServer();
     return card;
+  }
+
+  let cvecState = { loaded: false, enabled: false, busy: false };
+
+  async function setCvecEnabled(enabled) {
+    if (cvecState.busy) return;
+    cvecState.busy = true;
+    try {
+      const r = await fetch("v1/cvec", {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({ enabled: !!enabled }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        notify("error", "破解开关切换失败", (j.error && j.error.message) || `HTTP ${r.status}`);
+      } else {
+        cvecState.loaded = true;
+        cvecState.enabled = !!j.enabled;
+        syncCvecUi();
+        notify("success",
+          cvecState.enabled ? "去拒绝破解 (cvec)：已开启" : "去拒绝破解 (cvec)：已关闭 (原版)",
+          "网页聊天与 Magpie/外部客户端立即热生效（重启恢复当前配置文件默认值）。");
+      }
+    } catch (err) {
+      notify("error", "无法连接服务", String(err));
+    } finally {
+      cvecState.busy = false;
+    }
+  }
+
+  function ensureCvecHeaderBtn() {
+    let btn = document.getElementById("ext-cvec-pill");
+    if (btn) return btn;
+    const pill = document.getElementById("pill");
+    if (!pill || !pill.parentNode) return null;
+    btn = document.createElement("button");
+    btn.id = "ext-cvec-pill";
+    btn.type = "button";
+    btn.className = "st-btn st-btn--secondary ext-cvec-pill";
+    btn.hidden = true;
+    btn.onclick = () => setCvecEnabled(!cvecState.enabled);
+    pill.parentNode.insertBefore(btn, pill);
+    return btn;
+  }
+
+  function syncCvecUi() {
+    const btn = ensureCvecHeaderBtn();
+    if (btn) {
+      btn.hidden = !cvecState.loaded;
+      if (cvecState.loaded) {
+        btn.dataset.on = cvecState.enabled ? "1" : "0";
+        btn.textContent = cvecState.enabled ? "破解(cvec): 开" : "破解(cvec): 关";
+        btn.title = cvecState.enabled
+          ? "当前已开启正交投影去拒绝（点击一键关闭恢复原版；对网页与所有 API 客户端热生效）"
+          : "当前为原版无损模式（点击一键开启 214KB 正交投影去拒绝；对网页与所有 API 客户端热生效）";
+      }
+    }
+    if (VF.el) {
+      const cvecRow = VF.el.querySelector("#vf-cvec-row");
+      if (cvecRow) {
+        cvecRow.hidden = !cvecState.loaded;
+        const bOn = VF.el.querySelector("#vf-cvec-on");
+        const bOff = VF.el.querySelector("#vf-cvec-off");
+        if (bOn) bOn.dataset.on = cvecState.enabled ? "1" : "0";
+        if (bOff) bOff.dataset.on = !cvecState.enabled ? "1" : "0";
+      }
+    }
   }
 
   function renderVramCard(m, tab) {
@@ -333,10 +421,18 @@
       if (visElastic) {
         const b0 = card.querySelector("#vf-vis-0");
         const b120 = card.querySelector("#vf-vis-120");
-        if (b0) b0.dataset.on = visIdle != null && visIdle <= 0 ? "1" : "0";
+        const bKeep = card.querySelector("#vf-vis-keep");
+        if (b0) b0.dataset.on = visIdle != null && visIdle === 0 ? "1" : "0";
         if (b120) b120.dataset.on = visIdle != null && visIdle > 0 ? "1" : "0";
+        if (bKeep) bKeep.dataset.on = visIdle != null && visIdle < 0 ? "1" : "0";
       }
     }
+
+    const cvecLoaded = Boolean(eng.projection_loaded || (eng.cvec && String(eng.cvec) !== "0"));
+    const cvecOn = cvecLoaded ? (eng.projection_enabled !== false) : false;
+    cvecState.loaded = cvecLoaded;
+    cvecState.enabled = cvecOn;
+    syncCvecUi();
 
     const dp = eng.device_park || {};
     const rows = [
@@ -345,7 +441,8 @@
       ["当前预留", r != null ? `${fmtNum(r)} MiB` : null],
       ["整卡占用", hw.gpu_mem_used != null ? gb(hw.gpu_mem_used / (1024 * 1024)) : null],
       ["Strata 占用", hw.gpu_strata_used != null ? gb(hw.gpu_strata_used) : null],
-      ["视觉模型", visElastic ? `${eng.vision_alive ? "已加载" : "待命"} (${visIdle <= 0 ? "用完即卸" : `${Math.round(visIdle)}s`})` : null],
+      ["去拒绝破解", cvecLoaded ? (cvecOn ? "开启 (正交投影)" : "关闭 (原版无损)") : null],
+      ["视觉模型", visElastic ? `${eng.vision_alive ? "已加载" : "待命"} (${visIdle < 0 ? "常驻不卸" : (visIdle === 0 ? "用完即卸" : `${Math.round(visIdle)}s`)})` : null],
       ["休眠快照", parked && dp.host_bytes ? `${fmtNum(dp.host_bytes / 1073741824, 2)} GB` : null],
       ["推理翻译", m.reasoning_translation ? (m.reasoning_translation.enabled ? `开启 (${m.reasoning_translation.backend})` : "关闭") : null],
     ].filter(([, val]) => val != null);
@@ -456,6 +553,11 @@
 
   window.addEventListener("strata:metrics", (ev) => {
     const d = ev.detail || {};
+    const eng = (d.metrics && d.metrics.engine) || {};
+    const loaded = Boolean(eng.projection_loaded || (eng.cvec && String(eng.cvec) !== "0"));
+    cvecState.loaded = loaded;
+    cvecState.enabled = loaded ? (eng.projection_enabled !== false) : false;
+    syncCvecUi();
     renderVramCard(d.metrics, d.tab);
     renderBatchStrip(d.metrics, d.tab);
   });

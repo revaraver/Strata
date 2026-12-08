@@ -382,6 +382,19 @@ public:
         return true;
     }
 
+    // Returns: 1 = line received, 0 = timed out, -1 = EOF
+    int wait_next_for(std::string& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, timeout_ms)),
+                     [this] { return !q_.empty() || eof_; });
+        if (!q_.empty()) {
+            out = std::move(q_.front());
+            q_.pop_front();
+            return 1;
+        }
+        return eof_ ? -1 : 0;
+    }
+
     bool is_eof() {
         std::lock_guard<std::mutex> lk(m_);
         return eof_ && q_.empty();
@@ -560,16 +573,29 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 return false;
             }
             // Encode images (try GPU backend first, fallback to CPU ViT)
+            bool enc_ok = true;
             for (size_t k = 0; k < recs.size(); ++k) {
                 std::vector<float> emb;
                 std::string verr;
                 if (!backend.encode_image(recs[k], emb, verr)) {
-                    if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
-                    if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
+                    if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { enc_ok = false; break; }
+                    if (!cpu_vit.encode(recs[k], emb, err)) { enc_ok = false; break; }
                 }
                 rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
                 proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
             }
+            // Elastic vision policy: idle_s <= 0 unloads immediately right after encoding all images in this request!
+            const double vis_idle = backend.vision_idle_s();
+            if (vis_idle <= 0.0) {
+                const bool was_loaded = backend.vision_loaded() || cpu_vit.loaded;
+                if (backend.vision_loaded()) backend.unload_vision("right after encoding");
+                if (cpu_vit.loaded) cpu_vit.unload();
+                proto("VSTAT loaded=0 idle_s=0 unloaded=%d", was_loaded ? 1 : 0);
+            } else {
+                proto("VSTAT loaded=%d idle_s=%.1f unloaded=0",
+                      (backend.vision_loaded() || cpu_vit.loaded) ? 1 : 0, vis_idle);
+            }
+            if (!enc_ok) { rq.active = false; return false; }
         } else {
             rq.prompt_ids = pg.ids;
             rq.prompt_img_idx.assign(rq.prompt_ids.size(), -1);
@@ -694,6 +720,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                   st.kv_dtype == KvDtype::FP8_E4M3 ? "fp8" : "fp16");
             return true;
         }
+        if (line == "VUNLOAD") {
+            const bool was_loaded = backend.vision_loaded() || cpu_vit.loaded;
+            if (backend.vision_loaded()) backend.unload_vision("manual unload");
+            if (cpu_vit.loaded) cpu_vit.unload();
+            proto("VSTAT loaded=0 idle_s=%.1f unloaded=%d ack=1", backend.vision_idle_s(), was_loaded ? 1 : 0);
+            return true;
+        }
+        if (line.rfind("VIDLE ", 0) == 0) {
+            const double sec = std::max(0.0, std::atof(line.c_str() + 6));
+            backend.set_vision_idle_s(sec);
+            bool unloaded = false;
+            if (sec <= 0.0 && (backend.vision_loaded() || cpu_vit.loaded)) {
+                if (backend.vision_loaded()) backend.unload_vision("hot-switch 0s");
+                if (cpu_vit.loaded) cpu_vit.unload();
+                unloaded = true;
+            }
+            const bool loaded_now = backend.vision_loaded() || cpu_vit.loaded;
+            proto("VSTAT loaded=%d idle_s=%.1f unloaded=%d ack=1", loaded_now ? 1 : 0, sec, unloaded ? 1 : 0);
+            return true;
+        }
         if (line == "STOP") {
             for (auto& rq : reqs) if (rq.active && rq.is_solo) rq.cancelled = true;
             return true;
@@ -778,6 +824,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     std::vector<float> logits_buf;
 
     while (true) {
+        // 0. Elastic GPU vision idle timeout check (unloads automatically after idle_s without images!)
+        if (backend.idle_release_in_ms() == 0) {
+            backend.idle_release();
+            proto("VSTAT loaded=0 idle_s=%.1f unloaded=1", backend.vision_idle_s());
+        }
+
         // 1. Drain all queued stdin commands without blocking while any slot is active
         bool any_active = false;
         for (const auto& rq : reqs) if (rq.active) { any_active = true; break; }
@@ -785,7 +837,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         std::string line;
         if (!any_active) {
             if (quit_requested) break;
-            if (!in.wait_next(line)) break;
+            const int wait_ms = backend.idle_release_in_ms();
+            if (wait_ms > 0) {
+                const int wr = in.wait_next_for(line, std::min(wait_ms, 1000));
+                if (wr < 0) break;
+                if (wr == 0) continue;
+            } else {
+                if (!in.wait_next(line)) break;
+            }
             handle_line(line);
             while (!quit_requested && in.poll(line)) {
                 handle_line(line);

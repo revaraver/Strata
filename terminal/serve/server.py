@@ -779,6 +779,11 @@ class StrataEngine:
         self.ended, self.unloaded = True, True
         self.parked = False              # [local_ext] device-park state
         self.device_park_enabled = os.name == "nt" and (env or os.environ).get("STRATA_DEVICE_PARK") == "1"
+        self.inkling_vision_alive = False
+        self.inkling_vision_idle_s = 0.0
+        self._vstat_lock = threading.Lock()
+        self._vstat_ev = threading.Event()
+        self._vstat_ack: dict | None = None
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
@@ -1057,6 +1062,23 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("VSTAT"):
+                kv = {}
+                for part in line.split()[1:]:
+                    k, _, v = part.partition("=")
+                    try:
+                        kv[k] = float(v) if "." in v else int(v)
+                    except ValueError:
+                        kv[k] = v
+                if self.proc is proc:
+                    self.inkling_vision_alive = bool(kv.get("loaded", 0))
+                    if "idle_s" in kv:
+                        self.inkling_vision_idle_s = float(kv["idle_s"])
+                    if kv.get("ack"):
+                        with self._vstat_lock:
+                            self._vstat_ack = kv
+                        self._vstat_ev.set()
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -1365,6 +1387,32 @@ class StrataEngine:
                 self.info["device_park"] = out
                 self.info.setdefault("vram", {}).update(parked=self.parked, vram_free_mib=out.get("vram_free_mib"))
                 return out
+
+    def set_inkling_vision_idle(self, sec: float, timeout: float = 5.0) -> dict:
+        """[local_ext] Hot-switch Inkling-2-Mini in-process GPU ViT idle timeout via out-of-band VIDLE/VSTAT."""
+        sec = max(0.0, float(sec))
+        self.inkling_vision_idle_s = sec
+        if not self.alive():
+            return {"elastic": True, "elastic_idle_s": sec, "alive": False, "unloaded": False}
+        with self._vstat_lock:
+            self._vstat_ack = None
+            self._vstat_ev.clear()
+        self._send(f"VIDLE {sec:g}")
+        if self._vstat_ev.wait(timeout=timeout):
+            with self._vstat_lock:
+                ack = dict(self._vstat_ack or {})
+            return {
+                "elastic": True,
+                "elastic_idle_s": float(ack.get("idle_s", sec)),
+                "alive": bool(ack.get("loaded", 0)),
+                "unloaded": bool(ack.get("unloaded", 0)),
+            }
+        return {
+            "elastic": True,
+            "elastic_idle_s": sec,
+            "alive": bool(self.inkling_vision_alive),
+            "unloaded": False,
+        }
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -3045,8 +3093,8 @@ class Vision:
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
-        _idle = cfg.get("elastic_idle_s")  # [local_ext] allow 0 = immediate unload after encode
-        self.elastic_idle_s = 120.0 if _idle is None else max(0.0, float(_idle))
+        _idle = cfg.get("elastic_idle_s")  # [local_ext] -1 = resident (stay loaded until unload/switch); 0 = immediate unload; >0 = idle seconds
+        self.elastic_idle_s = 120.0 if _idle is None else (-1.0 if float(_idle) < 0 else float(_idle))
         if not lazy and not self.elastic:
             self._start()
 
@@ -4150,6 +4198,8 @@ class Service:
         self.reasoning_translation: TranslationManager | None = None  # [local_ext]
         self.video_cfg: dict | None = None  # [local_ext]
         self.last_video_stats: list[dict] = []  # [local_ext]
+        self.inkling_vision_elastic = False  # [local_ext] in-process elastic GPU ViT for Inkling-2-Mini
+        self.inkling_vision_idle_s = 0.0     # [local_ext] 0 = immediate unload right after encoding
         self.vram_presets = _local_vram.VramPresetsStore(ROOT.parent / "data" / "vram_presets.json")  # [local_ext]
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
@@ -4708,11 +4758,12 @@ class Service:
 
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
-        "down", "busy" (a request holds the turn, or a picture came more recently) or "nothing" (not elastic or not
-        holding anything)."""
+        "down", "busy" (a request holds the turn, or a picture came more recently, or resident mode < 0) or "nothing"."""
         v = self.vision
         if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
             return "nothing"
+        if not force and v.elastic_idle_s < 0:
+            return "busy"
         if not force and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
         if not self.fifo.acquire(blocking=False):
@@ -4722,33 +4773,139 @@ class Service:
         finally:
             self.fifo.release()
 
+    def _inkling_vision_elastic(self) -> bool:
+        return bool(self.inkling and self.has_vision() and getattr(self, "inkling_vision_elastic", False))
+
     def set_vision_elastic_idle_s(self, value) -> dict:
-        """[local_ext] Hot-switch elastic vision idle timeout (0 = immediate unload; None = 120s)."""
+        """[local_ext] Hot-switch elastic vision idle timeout (-1 = resident/keep; 0 = immediate unload; >0 = idle seconds; None = 120s)."""
+        if value is None or value == "":
+            sec = 120.0
+        elif isinstance(value, str) and value.strip().lower() in ("-1", "keep", "resident", "forever", "never"):
+            sec = -1.0
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"idle_s: expected a number (-1, 0, or > 0), got {value!r}")
+            sec = -1.0 if float(value) < 0 else float(value)
+        if self.vision is None and self._inkling_vision_elastic():
+            self.inkling_vision_idle_s = sec
+            res = (self.engine.set_inkling_vision_idle(sec)
+                   if hasattr(self.engine, "set_inkling_vision_idle")
+                   else {"elastic": True, "elastic_idle_s": sec, "alive": False, "unloaded": False})
+            label = "resident (keep)" if sec < 0 else ("0 s (immediate unload)" if sec == 0 else f"{sec:g} s")
+            print(f"[strata] images (inkling): elastic_idle_s hot-applied -> {label}"
+                  + ("; idle GPU reader unloaded now" if res.get("unloaded") else ""), flush=True)
+            return res
         v = self.vision
         if v is None:
             raise ValueError("this server has no vision encoder configured")
         if not getattr(v, "elastic", False):
             raise ValueError("vision.elastic is not enabled on this server")
-        if value is None or value == "":
-            sec = 120.0
-        else:
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) < 0:
-                raise ValueError(f"idle_s: expected a number >= 0, got {value!r}")
-            sec = float(value)
         v.elastic_idle_s = sec
         unloaded = False
-        if sec <= 0 and (self.vision_held or v.alive()):
+        loaded_now = False
+        loading_bg = False
+        if sec == 0 and (self.vision_held or v.alive()):
             unloaded = self._vision_idle_down(force=True) == "down"
-        label = "0 s (immediate unload)" if sec <= 0 else f"{sec:g} s"
-        print(f"[strata] images: elastic_idle_s hot-applied -> {label}"
-              + ("; idle encoder unloaded now" if unloaded else ""), flush=True)
-        return {"elastic": True, "elastic_idle_s": v.elastic_idle_s, "alive": bool(v.alive()), "unloaded": unloaded}
+        elif sec > 0 and v.alive():
+            self.last_image_at = time.time()
+        elif sec < 0 and not v.alive():
+            if self.loaded() and not getattr(self.engine, "parked", False):
+                if self.fifo.acquire(blocking=False):
+                    try:
+                        self._vision_up()
+                        self.last_image_at = time.time()
+                        loaded_now = bool(v.alive())
+                    except Exception as e:
+                        print(f"[strata] images: eager resident load failed: {e}", flush=True)
+                    finally:
+                        self.fifo.release()
+                else:
+                    loading_bg = True
+                    def _bg_load():
+                        with self.fifo:
+                            if v.elastic_idle_s < 0 and not v.alive() and self.loaded() and not getattr(self.engine, "parked", False):
+                                try:
+                                    self._vision_up()
+                                    self.last_image_at = time.time()
+                                except Exception as e:
+                                    print(f"[strata] images: deferred resident load failed: {e}", flush=True)
+                    threading.Thread(target=_bg_load, daemon=True).start()
+        label = "resident (keep until unload)" if sec < 0 else ("0 s (immediate unload)" if sec == 0 else f"{sec:g} s")
+        note = ("; encoder loaded now" if loaded_now else
+                ("; loading encoder in background" if loading_bg else
+                 ("; idle encoder unloaded now" if unloaded else "")))
+        print(f"[strata] images: elastic_idle_s hot-applied -> {label}{note}", flush=True)
+        return {
+            "elastic": True,
+            "elastic_idle_s": v.elastic_idle_s,
+            "alive": bool(v.alive()),
+            "unloaded": unloaded,
+            "loaded_now": loaded_now,
+            "loading_bg": loading_bg,
+        }
+
+    def projection_loaded(self) -> bool:
+        """[local_ext] True when the engine is loaded with (or configured with) a control vector."""
+        cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
+        if str(cvec) not in ("0", "", "None"):
+            return True
+        eng_args = getattr(self.engine, "args", None) or []
+        return any(a in ("--control-vector", "--control-vector-scaled") for a in eng_args)
+
+    def projection_enabled(self) -> bool:
+        """[local_ext] Effective default for experimental_speed_projection when a request omits it."""
+        if not self.projection_loaded():
+            return False
+        if "experimental_speed_projection" in self.shared:
+            return bool(self.shared["experimental_speed_projection"])
+        if "experimental_speed_projection" in self.sampling_defaults:
+            return bool(self.sampling_defaults["experimental_speed_projection"])
+        return True
+
+    def set_projection_default(self, enabled) -> dict:
+        """[local_ext] Runtime hot-switch for cvec projection default (does not overwrite config JSON)."""
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled: expected true or false")
+        if not self.projection_loaded():
+            raise ValueError("this server was started without a control vector (--control-vector-scaled)")
+        self.sampling_defaults["experimental_speed_projection"] = enabled
+        if "experimental_speed_projection" in self.shared:
+            self.shared["experimental_speed_projection"] = enabled
+        print(f"[strata] cvec projection hot-applied -> {'ON' if enabled else 'OFF'} "
+              "(runtime only; restart restores config default)", flush=True)
+        return {"loaded": True, "enabled": enabled}
 
     def start_vision_idle(self):
+        if self._inkling_vision_elastic():
+            sec = float(self.inkling_vision_idle_s)
+            if self.loaded() and hasattr(self.engine, "set_inkling_vision_idle"):
+                try:
+                    self.engine.set_inkling_vision_idle(sec)
+                except Exception as e:
+                    print(f"[strata] images (inkling): initial VIDLE failed: {e}", flush=True)
+            if sec <= 0:
+                print("[strata] images (inkling): GPU picture reader loads on demand and unloads immediately after encoding",
+                      flush=True)
+            else:
+                print(f"[strata] images (inkling): GPU picture reader loads on demand and unloads after {sec:g} s without one",
+                      flush=True)
+            return
         v = self.vision
         if not getattr(v, "elastic", False):
             return
-        if v.elastic_idle_s <= 0:  # [local_ext]
+        if v.elastic_idle_s < 0:  # [local_ext] resident keep-loaded mode
+            print("[strata] images: the image encoder stays resident in GPU memory (unloads on model sleep/unload)",
+                  flush=True)
+            def _eager_start():
+                with self.fifo:
+                    if v.elastic_idle_s < 0 and not v.alive() and self.loaded() and not getattr(self.engine, "parked", False):
+                        try:
+                            self._vision_up()
+                            self.last_image_at = time.time()
+                        except Exception as e:
+                            print(f"[strata] images: startup resident load failed: {e}", flush=True)
+            threading.Thread(target=_eager_start, daemon=True).start()
+        elif v.elastic_idle_s == 0:  # [local_ext]
             print("[strata] images: the image encoder starts on demand and stops immediately after encoding",
                   flush=True)
         else:
@@ -4759,6 +4916,8 @@ class Service:
             while True:
                 idle = v.elastic_idle_s
                 time.sleep(5.0 if idle <= 0 else max(1.0, min(5.0, idle / 4)))
+                if v.elastic_idle_s < 0:
+                    continue
                 try:
                     self._vision_idle_down()
                 except Exception as e:                 # tried again at the next turn; the thread keeps running
@@ -4907,6 +5066,11 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
+        if self._inkling_vision_elastic() and hasattr(self.engine, "set_inkling_vision_idle"):
+            try:
+                self.engine.set_inkling_vision_idle(self.inkling_vision_idle_s)
+            except Exception as e:
+                print(f"[strata] images (inkling): could not re-apply vision idle ({e})", flush=True)
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
@@ -5274,9 +5438,13 @@ class Service:
                   "gen": getattr(self.engine, "gen", None),
                   "parked": bool(getattr(self.engine, "parked", False)),
                   "device_park_enabled": bool(getattr(self.engine, "device_park_enabled", False)),
-                  "vision_elastic": bool(getattr(self.vision, "elastic", False)),
-                  "vision_elastic_idle_s": getattr(self.vision, "elastic_idle_s", None) if self.vision else None,
-                  "vision_alive": bool(self.vision.alive()) if self.vision else False,
+                  "vision_elastic": bool(getattr(self.vision, "elastic", False)) or self._inkling_vision_elastic(),
+                  "vision_elastic_idle_s": (getattr(self.vision, "elastic_idle_s", None) if self.vision
+                                            else (self.inkling_vision_idle_s if self._inkling_vision_elastic() else None)),
+                  "vision_alive": (bool(self.vision.alive()) if self.vision
+                                   else (bool(getattr(self.engine, "inkling_vision_alive", False)) if self._inkling_vision_elastic() else False)),
+                  "projection_loaded": self.projection_loaded(),
+                  "projection_enabled": self.projection_enabled(),
                   **dict(getattr(self.engine, "info", {}) or {})}
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
@@ -5570,7 +5738,7 @@ class Service:
                 finally:
                     if not cached:  # [local_ext] don't reset elastic vision idle timer on cached history images
                         self.last_image_at = time.time()
-                        if getattr(self.vision, "elastic", False) and getattr(self.vision, "elastic_idle_s", 1.0) <= 0:
+                        if getattr(self.vision, "elastic", False) and getattr(self.vision, "elastic_idle_s", 1.0) == 0:
                             self._vision_down_unlocked("right after encoding")
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
@@ -7731,6 +7899,17 @@ def make_handler(svc: Service):
                         return
                     self._json(200, {"status": "ok", **res})
                     return
+                if path == "/v1/cvec":                       # [local_ext] runtime hot-switch for cvec projection default
+                    if not self._own_page("the cvec projection toggle can be changed"):
+                        return
+                    raw_en = req.get("enabled") if "enabled" in req else req.get("experimental_speed_projection")
+                    try:
+                        res = svc.set_projection_default(raw_en)
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, {"status": "ok", **res})
+                    return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
                         return
@@ -8001,7 +8180,7 @@ def make_handler(svc: Service):
                     raw_bud = new.get("reasoning_budget_tokens")
                     svc.reasoning_budget_configured = raw_bud is not None
                     svc.reasoning_budget_tokens = int(raw_bud) if raw_bud is not None else 0
-                if "vision.elastic_idle_s" in changed and getattr(svc.vision, "elastic", False):
+                if "vision.elastic_idle_s" in changed and (getattr(svc.vision, "elastic", False) or svc._inkling_vision_elastic()):
                     raw_vi = new.get("vision", {}).get("elastic_idle_s") if isinstance(new.get("vision"), dict) else None
                     svc.set_vision_elastic_idle_s(raw_vi)
                 hot_keys = [k for k in changed if k in ("aliases", "model_profiles", "reasoning_effort",
@@ -9193,7 +9372,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         lazy = a.lazy or cfg.get("lazy_load") is True
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
-        if cfg.get("vision"):
+        if cfg.get("vision") and not inkling_kind.is_inkling(cfg) and cfg["vision"].get("exe"):
             elastic = cfg["vision"].get("elastic") is True
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else
                   "loading the vision encoder ..." if not lazy else
@@ -9298,6 +9477,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
+            if svc.has_vision():
+                vcfg_ink = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
+                svc.inkling_vision_elastic = vcfg_ink.get("elastic") is not False
+                raw_idle = vcfg_ink.get("elastic_idle_s")
+                svc.inkling_vision_idle_s = 0.0 if raw_idle is None else max(0.0, float(raw_idle))
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

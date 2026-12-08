@@ -10,9 +10,11 @@
 #include "ink_dspark.cuh"
 #include "ink_runner.cuh"
 #include "ink_spec.cuh"
+#include "ink_vision_cuda.cuh"
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -80,6 +82,70 @@ public:
     bool dspark_ready() const override { return initialized_ && dspark_ && dspark_->ready; }
 
     std::string device_info() const override { return dev_info_; }
+
+    // Elastic on-demand GPU Vision ViT (23-layer BF16 TC2 CUDA ViT, ~640 MiB weights):
+    // Loads lazily on first image, runs in ~50-150ms, and unloads immediately (idle_s=0) or after idle_s seconds.
+    bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
+        if (!initialized_ || !vit_planned_ || vit_path_.empty()) return false;
+        cudaSetDevice(gpu_id_);
+        if (!vit_) vit_ = std::make_unique<strata::ink::InkVisionCuda>();
+        if (!vit_->loaded()) {
+            const double t0 = strata::ink::now_s();
+            if (!vit_->load(vit_path_, gpu_id_, err)) {
+                std::fprintf(stderr, "[InkCUDA] GPU vision load failed (%s); falling back to CPU\n", err.c_str());
+                vit_->release();
+                return false;
+            }
+            std::fprintf(stderr, "[InkCUDA] GPU vision loaded: %.0f MiB in %.2f s (%s)\n",
+                         (double)vit_->weight_bytes() / 1048576.0,
+                         strata::ink::now_s() - t0,
+                         vit_->precision() == strata::ink::VitPrec::TC2 ? "BF16 TC2" :
+                         (vit_->precision() == strata::ink::VitPrec::BF16 ? "BF16" : "FP32"));
+        }
+        const bool ok = vit_->encode(img, out_embeds, err);
+        vit_last_ = std::chrono::steady_clock::now();
+        if (ok) {
+            std::fprintf(stderr, "[InkCUDA] GPU vision encoded %dx%d -> %d tok in %.1f ms (act=%.0f MiB freed)\n",
+                         img.orig_w, img.orig_h, img.num_lm_tokens(), vit_->last_encode_ms(),
+                         (double)vit_->last_act_bytes() / 1048576.0);
+        } else {
+            std::fprintf(stderr, "[InkCUDA] GPU vision encode failed (%s); releasing & falling back to CPU\n", err.c_str());
+            vit_->release();
+        }
+        return ok;
+    }
+
+    bool vision_loaded() const override { return vit_ && vit_->loaded(); }
+
+    void unload_vision(const char* reason = nullptr) override {
+        if (!vit_ || !vit_->loaded()) return;
+        const double mib = (double)vit_->weight_bytes() / 1048576.0;
+        vit_->release();
+        std::fprintf(stderr, "[InkCUDA] GPU vision unloaded (%s, %.0f MiB freed)\n",
+                     reason ? reason : "requested", mib);
+    }
+
+    void set_vision_idle_s(double sec) override {
+        vit_idle_s_ = std::max(0.0, sec);
+    }
+
+    double vision_idle_s() const override { return vit_idle_s_; }
+
+    int idle_release_in_ms() const override {
+        if (!vit_ || !vit_->loaded()) return -1;
+        if (vit_idle_s_ <= 0.0) return 0;
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - vit_last_).count();
+        const double left = vit_idle_s_ * 1000.0 - elapsed_ms;
+        return left <= 0.0 ? 0 : (int)left + 1;
+    }
+
+    void idle_release() override {
+        if (!vit_ || !vit_->loaded()) return;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "idle %.0fs", vit_idle_s_);
+        unload_vision(buf);
+    }
 
     BackendStats stats() const override {
         BackendStats st{};
@@ -187,6 +253,28 @@ public:
         size_t min_reserve_bytes = min_kv_bytes + ws_pad;
         if (opts.vram_reserve_mib >= 0) {
             min_reserve_bytes = std::max(min_reserve_bytes, (size_t)opts.vram_reserve_mib << 20);
+        }
+
+        // Plan elastic on-demand GPU Vision headroom so 1st image never OOMs (0 MiB allocated until an image arrives!)
+        vit_planned_ = false;
+        vit_path_.clear();
+        vit_idle_s_ = std::max(0.0, opts.vision_idle_s);
+        if (!opts.vision_path.empty() && opts.layer_split.empty() && prop.totalGlobalMem >= (16ull << 30)) {
+            ink2::VisionShardInfo vinfo;
+            std::string verr0;
+            if (ink2::vision_probe(opts.vision_path, vinfo, verr0)) {
+                vit_planned_ = true;
+                vit_path_ = opts.vision_path;
+                const size_t room = strata::ink::InkVisionCuda::weight_bytes_of(vinfo)
+                                  + strata::ink::InkVisionCuda::activation_bytes(
+                                        vinfo.c, 1024, strata::ink::InkVisionCuda::default_precision(sm_cc))
+                                  + (64ull << 20);
+                min_reserve_bytes += room;
+                std::fprintf(stderr, "[InkCUDA] GPU vision planned: %.0f MiB headroom reserved (elastic_idle_s=%.0f)\n",
+                             (double)room / 1048576.0, vit_idle_s_);
+            } else {
+                std::fprintf(stderr, "[InkCUDA] GPU vision probe failed: %s\n", verr0.c_str());
+            }
         }
 
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
@@ -1421,6 +1509,7 @@ private:
             runner_->prof_print("InkCUDA", prof_steps_);
             prof_steps_ = 0;
         }
+        if (vit_) { vit_->release(); vit_.reset(); }
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }
         if (runner_) { runner_->free_all(); runner_.reset(); }
         if (d_sconv_snap_) { cudaFree(d_sconv_snap_); d_sconv_snap_ = nullptr; }
@@ -1484,6 +1573,11 @@ private:
     strata::ink::InkCudaModel model_;
     std::unique_ptr<strata::ink::InkCudaRunner> runner_;
     std::unique_ptr<strata::ink::InkDSpark> dspark_;
+    std::unique_ptr<strata::ink::InkVisionCuda> vit_;
+    std::string vit_path_;
+    bool vit_planned_ = false;
+    double vit_idle_s_ = 0.0;
+    std::chrono::steady_clock::time_point vit_last_{};
     float* d_sconv_snap_ = nullptr;
     float* d_h_sel_ = nullptr;
     int32_t* d_sel_idx_ = nullptr;

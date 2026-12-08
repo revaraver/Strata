@@ -35,6 +35,7 @@ struct BackendOpts {
     bool enable_dspark = true;
     std::string dspark_path;     // optional external mtp.safetensors or dspark-*.gguf
     std::string vision_path;
+    double vision_idle_s = 0.0;  // 0 = elastic immediate unload right after encoding; >0 = keep resident for N seconds
 };
 
 struct BackendStats {
@@ -149,6 +150,12 @@ public:
         (void)img; (void)out_embeds; (void)err;
         return false;
     }
+    virtual bool vision_loaded() const { return false; }
+    virtual void unload_vision(const char* reason = nullptr) { (void)reason; }
+    virtual void set_vision_idle_s(double sec) { (void)sec; }
+    virtual double vision_idle_s() const { return 0.0; }
+    virtual int idle_release_in_ms() const { return -1; }
+    virtual void idle_release() {}
 
     // Verify Section 5 selfcheck / golden ops parity on this backend
     virtual bool selfcheck(std::string& err) = 0;

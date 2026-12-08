@@ -410,6 +410,7 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
+    uint64_t raw_tensor_count() const { return raw_tensor_count_; }
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
@@ -597,6 +598,57 @@ private:
             t.offset = c.read<uint64_t>();
             tensors_.push_back(std::move(t));
         }
+        raw_tensor_count_ = n_tensors;
+        // Virtual zero-copy expansion of Qwen4 merged tensors ([a | b] along dim 1, llama.cpp qwen4exp.cpp):
+        //   blk.L.hc_attn_down_inject.weight -> hc_attn_down.weight [hc_dim, hc_lr] + hc_attn_inject.weight [hc_dim, hc]
+        //   blk.L.hc_ffn_down_inject.weight  -> hc_ffn_down.weight  [hc_dim, hc_lr] + hc_ffn_inject.weight  [hc_dim, hc]
+        //   blk.L.attn_qkv_gate.weight       -> attn_qkv.weight     [N, conv_dim]   + attn_gate.weight      [N, value_dim]
+        //   blk.L.ssm_beta_alpha.weight      -> ssm_beta.weight     [N, v_heads]    + ssm_alpha.weight      [N, v_heads]
+        {
+            uint64_t hc_cnt = (uint64_t) core::kCompiledGeometry.hc;
+            if (const MetaValue* v = get("qwen4exp.hyper_connection.count"); v && v->is_num() && v->u > 0) hc_cnt = v->u;
+            uint64_t ssm_vdim = (uint64_t) core::kCompiledGeometry.ssm_value_dim;
+            if (const MetaValue* v = get("qwen4exp.ssm.inner_size"); v && v->is_num() && v->u > 0) ssm_vdim = v->u;
+            std::vector<TensorInfo> expanded;
+            expanded.reserve(tensors_.size() + 160);
+            auto try_split = [&](const TensorInfo& t, const char* suf, const char* suf_a, const char* suf_b,
+                                 uint64_t n_b_want) -> bool {
+                const size_t slen = std::strlen(suf);
+                if (t.shape.size() != 2 || t.name.size() <= slen ||
+                    t.name.compare(t.name.size() - slen, slen, suf) != 0)
+                    return false;
+                if (n_b_want == 0 || t.shape[1] <= n_b_want) return false;
+                const std::string prefix = t.name.substr(0, t.name.size() - slen);
+                const std::string na = prefix + suf_a;
+                const std::string nb = prefix + suf_b;
+                if (names.count(na) || names.count(nb)) return false;
+                int be = 0, bb = 0;
+                if (!block_geometry(t.type, be, bb) || be <= 0 || t.shape[0] % (uint64_t) be != 0) return false;
+                const uint64_t row_bytes = (t.shape[0] / (uint64_t) be) * (uint64_t) bb;
+                const uint64_t n_a = t.shape[1] - n_b_want;
+                TensorInfo ta = t;
+                ta.name = na;
+                ta.shape[1] = n_a;
+                TensorInfo tb = t;
+                tb.name = nb;
+                tb.shape[1] = n_b_want;
+                tb.offset = t.offset + n_a * row_bytes;
+                names.insert(na);
+                names.insert(nb);
+                expanded.push_back(std::move(ta));
+                expanded.push_back(std::move(tb));
+                return true;
+            };
+            for (const TensorInfo& t : tensors_) {
+                if (try_split(t, ".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", hc_cnt)) continue;
+                if (try_split(t, ".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", hc_cnt)) continue;
+                if (try_split(t, ".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", ssm_vdim)) continue;
+                if (t.shape.size() == 2 && (t.shape[1] % 2 == 0) &&
+                    try_split(t, ".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", t.shape[1] / 2)) continue;
+                expanded.push_back(t);
+            }
+            tensors_.swap(expanded);
+        }
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
             if (a->u) align = a->u;
@@ -616,7 +668,7 @@ private:
     bool use_mmap_ = true;
     std::vector<uint8_t> hdr_buf_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32, raw_tensor_count_ = 0;
     uint32_t version_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;
@@ -724,7 +776,7 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
-            tensors += g.tensors().size();
+            tensors += g.raw_tensor_count();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
@@ -896,6 +948,11 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+    int64_t n_mtp_in_file = 0;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers"); v && v->is_num() && (int64_t) v->u > 0) {
+        n_mtp_in_file = (int64_t) v->u;
+        if (g.n_layers > n_mtp_in_file) g.n_layers -= n_mtp_in_file;
+    }
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -934,7 +991,9 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        const uint64_t expect_base = (uint64_t) g.n_layers;
+        const uint64_t expect_with_mtp = (uint64_t) (g.n_layers + n_mtp_in_file);
+        if (v->type != MetaType::ARRAY || (v->count != expect_base && v->count != expect_with_mtp) || v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

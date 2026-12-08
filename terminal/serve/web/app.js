@@ -386,6 +386,9 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
+  if (eng && eng.projection_loaded && typeof eng.projection_enabled === "boolean") {
+    settings.esp = eng.projection_enabled;
+  }
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
@@ -1726,7 +1729,10 @@ function loadDrawer(s = settings) {
   $("s-max").value = s.max; $("s-seed").value = s.seed;
   $("s-math").setAttribute("aria-checked", String(!!s.math));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
-  $("s-esp").setAttribute("aria-checked", String(s.esp !== false));
+  const serverEsp = (lastMetrics && lastMetrics.engine && lastMetrics.engine.projection_loaded
+                     && typeof lastMetrics.engine.projection_enabled === "boolean")
+                    ? lastMetrics.engine.projection_enabled : (s.esp !== false);
+  $("s-esp").setAttribute("aria-checked", String(serverEsp));
   $("esp-row").hidden = !projectionLoaded();
   $("s-mcp").setAttribute("aria-checked", String(s.mcp !== false));
   $("s-share").setAttribute("aria-checked", String(sharedOn));
@@ -1772,7 +1778,10 @@ async function saveShared(on, s) {
 }
 // the engine was started with the experimental-speed-projection control vector (INFO cvec=...)
 function projectionLoaded() {
-  const c = lastMetrics && lastMetrics.engine ? lastMetrics.engine.cvec : 0;
+  const eng = lastMetrics && lastMetrics.engine;
+  if (!eng) return false;
+  if (typeof eng.projection_loaded === "boolean") return eng.projection_loaded;
+  const c = eng.cvec || 0;
   return !!c && c !== "0";
 }
 function outputs() {
@@ -1816,8 +1825,17 @@ $("s-apply").onclick = async () => {
     const m = messages[+el.dataset.i];
     updateAssistant(el, m, !!busy && busy.msg === m);  // the element send() holds stays the same while an answer streams
   }
+  const prevEsp = (lastMetrics && lastMetrics.engine && typeof lastMetrics.engine.projection_enabled === "boolean")
+                  ? lastMetrics.engine.projection_enabled : !!prev.esp;
   const share = checked("s-share");
   openDrawer(false);
+  if (projectionLoaded() && settings.esp !== prevEsp) {
+    try {
+      const cr = await fetch("v1/cvec", {method: "POST", headers: headers(true),
+                                         body: JSON.stringify({enabled: !!settings.esp})});
+      if (cr.ok && lastMetrics && lastMetrics.engine) lastMetrics.engine.projection_enabled = !!settings.esp;
+    } catch (e) { /* best effort sync with server runtime default */ }
+  }
   if (share || sharedOn) {
     try {
       await saveShared(share, settings);

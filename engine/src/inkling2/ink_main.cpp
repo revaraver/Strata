@@ -405,6 +405,8 @@ int main(int argc, char** argv) {
         } else if (a == "--vision") {
             cfg.vision_path = next();
             cfg.bopts.vision_path = cfg.vision_path;
+        } else if (a == "--vision-idle-s") {
+            cfg.bopts.vision_idle_s = std::max(0.0, std::atof(next().c_str()));
         } else if (a == "--max-context" || a == "--ctx") {
             cfg.bopts.max_ctx = std::atoi(next().c_str());
         } else if (a == "--parallel" || a == "--batch" || a == "--slots") {

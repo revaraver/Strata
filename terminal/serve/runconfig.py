@@ -37,8 +37,8 @@ EDITABLE = [
     ("model_profiles", "profiles",
      "分身模型：共用当前已加载模型的其他名称，每个可单独设置思考开关、思考强度与预算；保存后热生效并同步至共享文件"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
-    ("vision.elastic_idle_s", ("vision", "num>=0"),
-     "Seconds to keep the elastic vision encoder loaded after an image (0 = unload immediately; empty = 120 s; hot-applied)"),
+    ("vision.elastic_idle_s", ("vision", "num>=-1"),
+     "Seconds to keep the elastic vision encoder loaded after an image (-1 = resident until unload; 0 = unload immediately; empty = 120 s; hot-applied)"),
     ("mtp", "bool", "Draft layer (MTP): off starts the engine without it (about 1 GB less graphics memory, slower words per second); "
                     "empty or on: as installed"),
     ("lazy_load", "bool", "Start without loading the model; the first request loads it (text only)"),
@@ -128,7 +128,7 @@ def check(key: str, v, cfg: dict):
     if k == "vision":
         if not isinstance(cfg.get("vision"), dict):
             raise ValueError(f"{key}: this model has no vision encoder configured")
-        n = _number(key, v)
+        n = _number(key, v, lo=-1)
         return int(n) if isinstance(n, float) and n.is_integer() else n
     rule = kind[1]                                     # a sampling key: the server's own rules
     if rule == "num>=0":

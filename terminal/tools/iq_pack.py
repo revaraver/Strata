@@ -197,7 +197,7 @@ def check_split(files) -> None:
                 (total is not None and md.get("split.tensors.count") != total):
             raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
                              "(split.count / split.no / split.tensors.count)")
-    if total is not None and sum(len(g.tensors) for g in files) != total:
+    if total is not None and sum(getattr(g, "raw_tensor_count", len(g.tensors)) for g in files) != total:
         raise ValueError(f"the {n} shards hold {sum(len(g.tensors) for g in files)} tensors, but "
                          f"split.tensors.count is {total}")
 
@@ -280,9 +280,18 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     todo, problems = [], []
+    meta0 = model.files[0].metadata
+    n_mtp_in_file = int(meta0.get("qwen4exp.nextn_predict_layers") or 0)
+    n_base_layers = int(meta0.get("qwen4exp.block_count") or 0) - n_mtp_in_file if n_mtp_in_file > 0 else 0
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
+        if n_base_layers > 0 and t.name.startswith("blk."):
+            try:
+                if int(t.name.split(".")[1]) >= n_base_layers:
+                    continue
+            except ValueError:
+                pass
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
@@ -441,6 +450,10 @@ def expert_layout(model: Model, src: pathlib.Path):
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    meta0 = model.files[0].metadata
+    n_mtp_in_file = int(meta0.get("qwen4exp.nextn_predict_layers") or 0)
+    if n_mtp_in_file > 0 and int(meta0.get("qwen4exp.block_count") or 0) == n_layers:
+        n_layers -= n_mtp_in_file
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"

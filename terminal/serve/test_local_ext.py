@@ -362,6 +362,8 @@ class TestElasticVisionUnload(unittest.TestCase):
     def test_elastic_idle_zero_parses_and_unloads_immediately(self):
         v_zero = server.Vision({"exe": "x", "mmproj": "m", "model": "g", "gpu": True, "elastic": True, "elastic_idle_s": 0}, lazy=True)
         self.assertEqual(v_zero.elastic_idle_s, 0.0)
+        v_keep = server.Vision({"exe": "x", "mmproj": "m", "model": "g", "gpu": True, "elastic": True, "elastic_idle_s": -1}, lazy=True)
+        self.assertEqual(v_keep.elastic_idle_s, -1.0)
         v_def = server.Vision({"exe": "x", "mmproj": "m", "model": "g", "gpu": True, "elastic": True}, lazy=True)
         self.assertEqual(v_def.elastic_idle_s, 120.0)
 

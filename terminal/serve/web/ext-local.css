@@ -79,6 +79,7 @@
 }
 .vram-float .vf-vision-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -87,16 +88,31 @@
 }
 .vram-float .vf-vision-btns {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 .vram-float .vf-vision-btns .st-btn {
-  padding: 4px 8px;
+  padding: 4px 6px;
   font-size: 11px;
   min-height: 26px;
+  white-space: nowrap;
 }
 .vram-float .vf-vision-btns .st-btn[data-on="1"] {
   border-color: var(--st-accent, #2563eb);
   color: var(--st-accent, #2563eb);
+  font-weight: 600;
+}
+.ext-cvec-pill {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ext-cvec-pill[data-on="1"] {
+  border-color: var(--st-accent, #2563eb);
+  color: var(--st-accent-text, var(--st-accent, #2563eb));
+  background: color-mix(in srgb, var(--st-accent, #2563eb) 12%, transparent);
   font-weight: 600;
 }
 

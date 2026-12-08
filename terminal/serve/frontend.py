@@ -65,6 +65,7 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
+        self._is_qwen4 = "Supported efforts are xhigh, high, low and off." in self.source
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -83,6 +84,21 @@ class ChatTemplate:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
+        elif self._is_qwen4 and kwargs:
+            kwargs = dict(kwargs)
+            eff = kwargs.get("reasoning_effort")
+            if isinstance(eff, str):
+                low = eff.strip().lower()
+                if low == "medium":
+                    kwargs["reasoning_effort"] = "high"
+                elif low in ("none", "minimal", "disabled", "false"):
+                    kwargs["reasoning_effort"] = "off"
+                elif low in ("max", "maximum"):
+                    kwargs["reasoning_effort"] = "xhigh"
+            if kwargs.get("enable_thinking") is False and kwargs.get("reasoning_effort") not in (None, "off"):
+                kwargs["reasoning_effort"] = "off"
+            elif kwargs.get("enable_thinking") is True and kwargs.get("reasoning_effort") == "off":
+                kwargs.pop("reasoning_effort", None)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -180,7 +196,7 @@ VIDEO_PARTS = ("video", "video_url")  # [local_ext] pure-Python Form A video exp
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
-          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+          "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
 _EFFORT_QWEN = dict(EFFORT)
@@ -2114,10 +2130,16 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
+            # EMPTY-0229: three backticks right before </think> is a closing fence in thinking, not an inline quote
+            return False
         if before not in ('"', "'", "`"):
-            # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
-            # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
+            # #6218 + EMPTY-0229: parity taken from tracked state so a closing fence + </think> in one delta never leaves reply empty
+            snap = self._snap()
+            self._track(self.buf[:i])
+            line_now, ticks_now = self.line, self.ticks
+            self._restore(snap)
+            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
                 return after.lstrip().startswith("`")

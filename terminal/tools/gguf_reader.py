@@ -145,6 +145,38 @@ class GGUFFile:
             type_id, offset = self._unpack(fh, "<IQ")
             self.tensors.append(TensorInfo(name, shape, type_id,
                                            GGML_TYPES.get(type_id, f"type{type_id}"), offset))
+        self.raw_tensor_count = len(self.tensors)
+        # Virtual zero-copy expansion of Qwen4 merged tensors ([a | b] along dim 1, llama.cpp qwen4exp.cpp)
+        hc_cnt = int(self.metadata.get("qwen4exp.hyper_connection.count") or 4)
+        ssm_vdim = int(self.metadata.get("qwen4exp.ssm.inner_size") or 4096)
+        existing = {t.name for t in self.tensors}
+        expanded: list[TensorInfo] = []
+        for t in self.tensors:
+            split_spec = None
+            if len(t.shape) == 2:
+                if t.name.endswith(".hc_attn_down_inject.weight"):
+                    split_spec = (".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", hc_cnt)
+                elif t.name.endswith(".hc_ffn_down_inject.weight"):
+                    split_spec = (".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", hc_cnt)
+                elif t.name.endswith(".attn_qkv_gate.weight"):
+                    split_spec = (".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", ssm_vdim)
+                elif t.name.endswith(".ssm_beta_alpha.weight") and t.shape[1] % 2 == 0:
+                    split_spec = (".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", t.shape[1] // 2)
+            if split_spec is not None:
+                suf, suf_a, suf_b, n_b = split_spec
+                prefix = t.name[:-len(suf)]
+                na, nb = prefix + suf_a, prefix + suf_b
+                geom = BLOCK_GEOMETRY.get(t.type_name)
+                if geom is not None and 0 < n_b < t.shape[1] and t.shape[0] % geom[0] == 0 and na not in existing and nb not in existing:
+                    row_bytes = (t.shape[0] // geom[0]) * geom[1]
+                    n_a = t.shape[1] - n_b
+                    existing.add(na)
+                    existing.add(nb)
+                    expanded.append(TensorInfo(na, [t.shape[0], n_a], t.type_id, t.type_name, t.offset))
+                    expanded.append(TensorInfo(nb, [t.shape[0], n_b], t.type_id, t.type_name, t.offset + n_a * row_bytes))
+                    continue
+            expanded.append(t)
+        self.tensors = expanded
         align = self.metadata.get("general.alignment")
         if align is not None:
             if type(align) is not int or align <= 0 or align % 8:

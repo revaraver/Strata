@@ -1699,6 +1699,13 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if str(cfg.get("drafting") or "").strip().lower() == "hybrid":
         # Opt-in hybrid mode: keep explicit DFlash2 (solo) + MTP (--batch-mtp, STRATA_BATCH_DF2=0) flags intact.
         return Decision("dflash2", "dflash2")
+    if (str(cfg.get("drafting") or "").strip().lower() == "dflash2"
+            and _flag_value(args, "--draft") == "dflash2"
+            and _flag_value(args, "--draft-model")
+            and _here(Path(_flag_value(args, "--draft-model")))
+            and "--mtp" not in args):
+        # Explicit DFlash2 pack (e.g. Qwen4-35B-A3B-Dflash2): preserve exact flags including --mtp-draft-vocab.
+        return Decision("dflash2", "dflash2")
     name = cfg.get("model_name")
     fit = ""
     if not supported_model(name, family):

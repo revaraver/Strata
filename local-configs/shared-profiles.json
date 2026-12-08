@@ -1,0 +1,47 @@
+[
+  {
+    "name": "strata_compress",
+    "thinking": "off"
+  },
+  {
+    "name": "strata_vision",
+    "thinking": "on",
+    "reasoning_effort": "low",
+    "reasoning_budget_tokens": 2048
+  },
+  {
+    "name": "strata_2000",
+    "thinking": "inherit",
+    "reasoning_effort": "auto",
+    "reasoning_budget_tokens": 2000
+  },
+  {
+    "name": "strata_4096",
+    "thinking": "inherit",
+    "reasoning_effort": "auto",
+    "reasoning_budget_tokens": 4096
+  },
+  {
+    "name": "strata_20000",
+    "thinking": "inherit",
+    "reasoning_effort": "auto",
+    "reasoning_budget_tokens": 20000
+  },
+  {
+    "name": "strata_100",
+    "thinking": "inherit",
+    "reasoning_effort": "auto",
+    "reasoning_budget_tokens": 100
+  },
+  {
+    "name": "strata_1",
+    "thinking": "inherit",
+    "reasoning_effort": "auto",
+    "reasoning_budget_tokens": 1
+  },
+  {
+    "name": "strata_0",
+    "thinking": "off",
+    "reasoning_budget_tokens": 0
+  }
+]

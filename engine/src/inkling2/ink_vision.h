@@ -427,6 +427,11 @@ public:
     bool loaded = false;
     VisionShardInfo info;
 
+    void unload() {
+        weights_.clear();
+        loaded = false;
+    }
+
     bool load(const std::string& path, std::string& err) {
         if (loaded && info.path == path) return true;
         if (!vision_probe(path, info, err)) return false;
