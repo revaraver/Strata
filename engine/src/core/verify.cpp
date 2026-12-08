@@ -1665,7 +1665,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         cudaEventRecord(df_join_[i], df_side_[i]);
         cudaStreamWaitEvent(cs, df_join_[i], 0);
     };
-    const int64_t nQall = g.n_qsa_layers();
+    const int64_t nQall = g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
@@ -4840,7 +4840,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 #endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
+    const int64_t nQ = g_->n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g_->n_layers, g_->qsa_interval);
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -4858,6 +4859,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
+    {
+        const auto bp = strata::kernels::build_loop_schedule(g_->n_layers, g_->qsa_interval, lb_, le_);
+        b_plan_layers_.clear();
+        b_plan_layers_.reserve(bp.size());
+        for (const auto& stp : bp) b_plan_layers_.push_back(stp.layer);
+    }
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     if (g_batch_attn_rows || g_batch_gdn_groups) {   // #2234: which are on, and when attention cannot use its own
@@ -4915,7 +4922,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
+    const int64_t CB = 2 + MT;
+    const int64_t nQ = g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
@@ -4929,11 +4937,13 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         for (int t = 0; t < S; ++t)
             if (t == 0 || rows[t] != rows[t - 1])
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-        for (int64_t l = lb_; l < le_ && ok; ++l) {
+        const auto cplan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        for (size_t sidx = 0; sidx < cplan.size() && ok; ++sidx) {
+            const auto& stp = cplan[sidx];
+            const int64_t l = stp.layer;
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                const int64_t gdn_index = stp.gdn_slot;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
@@ -4971,8 +4981,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                          gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
                                          z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
                                          cs_);
-                ++gdn_index;
             } else {
+                const int64_t qsa_index = stp.qsa_slot;
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 for (int t = 0; t < S;) {
@@ -4988,7 +4998,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                                   0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
                 }
-                ++qsa_index;
             }
         }
         if (ok && ss_->ple.ready() && ple_stage())
@@ -5027,7 +5036,8 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
     const ModelGeometry& g = *g_;
     const uint64_t R = (uint64_t) rows, C = (uint64_t) g.ssm_conv_channels, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) std::max<int64_t>(g.n_gdn_layers(), 1), nQ = (uint64_t) std::max<int64_t>(g.n_qsa_layers(), 1);
+    const uint64_t nG = (uint64_t) std::max<int64_t>(g.n_gdn_layers() + strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval), 1);
+    const uint64_t nQ = (uint64_t) std::max<int64_t>(g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval), 1);
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t CB = 2 + (uint64_t) max_t_, nS = (uint64_t) slots_.size();
     const uint64_t floats[6] = {nG * R * C, nG * R * C, nG * R * HV, nG * R * HV, nQ * R * ID, R * HS};
@@ -5064,16 +5074,14 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t R = dc_rows_, CB = 2 + MT, nQ = g.n_qsa_layers();
+    const int64_t R = dc_rows_, CB = 2 + MT;
+    const int64_t nQ = g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const bool ple = ss_->ple.ready() && ple_stage();
-    auto layer_index = [&](int64_t& qsa_index, int64_t& gdn_index) {
-        qsa_index = gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-    };
+    const auto cplan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     auto finish = [&](cudaGraphExec_t& ex, bool ok, const char* what) {
         cudaGraph_t graph = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
@@ -5093,21 +5101,19 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             return false;
         }
         bool ok = true;
-        int64_t qsa_index = 0, gdn_index = 0;
-        layer_index(qsa_index, gdn_index);
         auto copy = [&](float* dst, const float* src, int64_t n) {
             ok = ok && cudaMemcpyAsync(dst, src, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
         };
-        for (int64_t l = lb_; l < le_; ++l) {
-            if (!is_qsa_layer(g, l)) {
+        for (const auto& stp : cplan) {
+            if (!is_qsa_layer(g, stp.layer)) {
+                const int64_t gdn_index = stp.gdn_slot;
                 copy(dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, qkv_L_ + (size_t) gdn_index * MT * C, S * C);
                 copy(dc_h_ + (size_t) (gdn_index * R + hbase) * C, h_L_ + (size_t) gdn_index * MT * C, S * C);
                 copy(dc_gate_ + (size_t) (gdn_index * R + hbase) * HV, gate_L_ + (size_t) gdn_index * MT * HV, S * HV);
                 copy(dc_beta_ + (size_t) (gdn_index * R + hbase) * HV, beta_L_ + (size_t) gdn_index * MT * HV, S * HV);
-                ++gdn_index;
             } else {
+                const int64_t qsa_index = stp.qsa_slot;
                 copy(dc_idx_ + (size_t) (qsa_index * R + hbase) * ID, idx_raw_L_ + (size_t) qsa_index * MT * ID, S * ID);
-                ++qsa_index;
             }
         }
         if (ple) copy(dc_hist_ + (size_t) hbase * HS, hist_snap_, S * HS);
@@ -5127,11 +5133,12 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             for (int t = 0; t < S; ++t)
                 if (t == 0 || rows[t] != rows[t - 1])
                     copy_i32_from_mapped(commitd_ + (size_t) rows[t] * CB, m_commitd_ + (size_t) rows[t] * CB, CB, cs_);
-            int64_t qsa_index = 0, gdn_index = 0;
-            layer_index(qsa_index, gdn_index);
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
+            for (size_t sidx = 0; sidx < cplan.size() && ok; ++sidx) {
+                const auto& stp = cplan[sidx];
+                const int64_t l = stp.layer;
                 const LayerView v(*wt_, l);
                 if (!is_qsa_layer(g, l)) {
+                    const int64_t gdn_index = stp.gdn_slot;
                     const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                     if (!wnm) { ok = false; break; }
                     for (int t = 0; t < S;) {
@@ -5150,8 +5157,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                             (int) g.ssm_k_heads, (int) HV, t - first, keep, cs_,
                                             t - first > 1 ? t - first : 0);
                     }
-                    ++gdn_index;
                 } else {
+                    const int64_t qsa_index = stp.qsa_slot;
                     const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wikn) { ok = false; break; }
                     for (int t = 0; t < S;) {
@@ -5166,7 +5173,6 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                       rope_scaling(), cs_);
                     }
-                    ++qsa_index;
                 }
             }
             if (ok && ple)
@@ -5205,7 +5211,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
-    b_steps_ = le_ - lb_;
+    b_steps_ = !b_plan_layers_.empty() ? (int64_t) b_plan_layers_.size() : (le_ - lb_);
     ring_now();
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
@@ -5613,7 +5619,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
+    const auto bplan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const int64_t steps = (int64_t) bplan.size();
     // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
     // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
     // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
@@ -5642,7 +5649,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         return true;
     }
     for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k;
+        const int64_t l = bplan[(size_t) k].layer;
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
         auto last_flush = a;
@@ -5866,7 +5873,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
             sx.ple_prev[1] = tokens[t];
         }
     b_k_ = 0;
-    b_steps_ = le_ - lb_;
+    b_steps_ = !b_plan_layers_.empty() ? (int64_t) b_plan_layers_.size() : (le_ - lb_);
     ring_now();
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
@@ -5895,8 +5902,9 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
         set_plan_slot(0);
+        const int64_t bl = (k >= 0 && (size_t) k < b_plan_layers_.size()) ? b_plan_layers_[(size_t) k] : (lb_ + k);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, bl);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5935,13 +5943,15 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
             const OnDevice on_device(device_);
             const cudaError_t q = cudaStreamQuery(cs_);
             if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (k + 1)) {
-                err = "verify batch: layer " + std::to_string(lb_ + k) + " never rang (" +
+                const int64_t bl = (k >= 0 && (size_t) k < b_plan_layers_.size()) ? b_plan_layers_[(size_t) k] : (lb_ + k);
+                err = "verify batch: layer " + std::to_string(bl) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                 b_running_ = false;
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
-                err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
+                const int64_t bl = (k >= 0 && (size_t) k < b_plan_layers_.size()) ? b_plan_layers_[(size_t) k] : (lb_ + k);
+                err = "verify batch: timed out at layer " + std::to_string(bl) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
                 return -1;
@@ -5958,7 +5968,9 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (now - last_ring() > std::chrono::milliseconds(2)) {
             const cudaError_t q = cudaStreamQuery(cs_);
             if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < (uint32_t) (b_k_ + 1)) {
-                err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (" +
+                const int64_t bk = b_k_.load(std::memory_order_acquire);
+                const int64_t bl = (bk >= 0 && (size_t) bk < b_plan_layers_.size()) ? b_plan_layers_[(size_t) bk] : (lb_ + bk);
+                err = "verify batch: layer " + std::to_string(bl) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                 b_running_ = false;
                 return -1;

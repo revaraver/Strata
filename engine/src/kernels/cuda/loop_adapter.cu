@@ -24,7 +24,8 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
-constexpr int kCublasMinTok = 8;
+constexpr int kTileMaxTok = 8;
+constexpr int kCublasMinTok = 16;
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
@@ -341,10 +342,24 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     const float* wr = w + (size_t) c * (size_t) n_embd;
     float* yr = out + base;
 
+    const bool vec4 = ((n_embd & 3) == 0) && (((uintptr_t) xr & 15u) == 0u) &&
+                      (((uintptr_t) wr & 15u) == 0u) && (((uintptr_t) yr & 15u) == 0u);
     float sum = 0.0f;
-    for (int i = tid; i < n_embd; i += blockDim.x) {
-        const float v = xr[i];
-        sum += v * v;
+    if (vec4) {
+        const int n4 = n_embd >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            sum = fmaf(v.x, v.x, sum);
+            sum = fmaf(v.y, v.y, sum);
+            sum = fmaf(v.z, v.z, sum);
+            sum = fmaf(v.w, v.w, sum);
+        }
+    } else {
+        for (int i = tid; i < n_embd; i += blockDim.x) {
+            const float v = xr[i];
+            sum = fmaf(v, v, sum);
+        }
     }
     __shared__ float smem[8];
     const int lane = tid & 31, warp = tid >> 5;
@@ -362,141 +377,259 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     }
     __syncthreads();
     const float inv = smem[0];
-    for (int i = tid; i < n_embd; i += blockDim.x) {
-        yr[i] = xr[i] * inv * wr[i];
+    if (vec4) {
+        const int n4 = n_embd >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(wr);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 xv = x4[i];
+            const float4 wv = __ldg(w4 + i);
+            y4[i] = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y, xv.z * inv * wv.z, xv.w * inv * wv.w);
+        }
+    } else {
+        for (int i = tid; i < n_embd; i += blockDim.x) {
+            yr[i] = xr[i] * inv * wr[i];
+        }
     }
 }
 
-// Project A: tmp[t, r] = sum_k x[t, k] * A[r, k]
-// Launch: grid(rank, n_tok), block(256)
-__global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
-                                       float* __restrict__ tmp, int in_dim, int rank) {
+// Multi-token register-tiled Project A (nt <= 8): reads weight matrix A ONCE across all nt decode tokens!
+// Launch: grid(rank, 1), block(256)
+__global__ void lora_proj_a_f32_tiled_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
+                                             float* __restrict__ tmp, int in_dim, int rank, int nt) {
     const int r = blockIdx.x;
-    const int t = blockIdx.y;
     const int tid = threadIdx.x;
-    const float* xr = x + (size_t) t * (size_t) x_ld;
     const float* ar = a + (size_t) r * (size_t) in_dim;
-    float sum = 0.0f;
-    for (int k = tid; k < in_dim; k += blockDim.x) sum += xr[k] * ar[k];
-    __shared__ float smem[8];
+    float sum[kTileMaxTok];
+#pragma unroll
+    for (int t = 0; t < kTileMaxTok; ++t) sum[t] = 0.0f;
+
+    const bool vec4 = ((in_dim & 3) == 0) && ((x_ld & 3) == 0) &&
+                      (((uintptr_t) x & 15u) == 0u) && (((uintptr_t) ar & 15u) == 0u);
+    if (vec4) {
+        const int n4 = in_dim >> 2;
+        const int ld4 = x_ld >> 2;
+        const float4* a4 = reinterpret_cast<const float4*>(ar);
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (int k = tid; k < n4; k += blockDim.x) {
+            const float4 av = __ldg(a4 + k);
+            for (int t = 0; t < nt; ++t) {
+                const float4 xv = x4[(size_t) t * (size_t) ld4 + (size_t) k];
+                sum[t] = fmaf(xv.x, av.x, sum[t]);
+                sum[t] = fmaf(xv.y, av.y, sum[t]);
+                sum[t] = fmaf(xv.z, av.z, sum[t]);
+                sum[t] = fmaf(xv.w, av.w, sum[t]);
+            }
+        }
+    } else {
+        for (int k = tid; k < in_dim; k += blockDim.x) {
+            const float av = __ldg(ar + k);
+            for (int t = 0; t < nt; ++t) {
+                sum[t] = fmaf(x[(size_t) t * (size_t) x_ld + (size_t) k], av, sum[t]);
+            }
+        }
+    }
+
+    __shared__ float smem[8][kTileMaxTok];
     const int lane = tid & 31, warp = tid >> 5;
-    sum = warp_sum_f(sum);
-    if (lane == 0) smem[warp] = sum;
+    for (int t = 0; t < nt; ++t) {
+        const float s = warp_sum_f(sum[t]);
+        if (lane == 0) smem[warp][t] = s;
+    }
     __syncthreads();
     if (warp == 0) {
-        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
-        tot = warp_sum_f(tot);
-        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        for (int t = 0; t < nt; ++t) {
+            float tot = (lane < 8) ? smem[lane][t] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (lane == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        }
     }
 }
 
-__global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x_ld, const float* __restrict__ a,
-                                       float* __restrict__ tmp, int in_dim, int rank) {
+__global__ void lora_proj_a_f16_tiled_kernel(const uint16_t* __restrict__ x_f16, int x_ld, const float* __restrict__ a,
+                                             float* __restrict__ tmp, int in_dim, int rank, int nt) {
     const int r = blockIdx.x;
-    const int t = blockIdx.y;
     const int tid = threadIdx.x;
-    const uint16_t* xr = x_f16 + (size_t) t * (size_t) x_ld;
     const float* ar = a + (size_t) r * (size_t) in_dim;
-    float sum = 0.0f;
+    float sum[kTileMaxTok];
+#pragma unroll
+    for (int t = 0; t < kTileMaxTok; ++t) sum[t] = 0.0f;
+
     for (int k = tid; k < in_dim; k += blockDim.x) {
-        const float xv = __half2float(*reinterpret_cast<const __half*>(&xr[k]));
-        sum += xv * ar[k];
+        const float av = __ldg(ar + k);
+        for (int t = 0; t < nt; ++t) {
+            const float xv = __half2float(*reinterpret_cast<const __half*>(&x_f16[(size_t) t * (size_t) x_ld + (size_t) k]));
+            sum[t] = fmaf(xv, av, sum[t]);
+        }
     }
-    __shared__ float smem[8];
+
+    __shared__ float smem[8][kTileMaxTok];
     const int lane = tid & 31, warp = tid >> 5;
-    sum = warp_sum_f(sum);
-    if (lane == 0) smem[warp] = sum;
+    for (int t = 0; t < nt; ++t) {
+        const float s = warp_sum_f(sum[t]);
+        if (lane == 0) smem[warp][t] = s;
+    }
     __syncthreads();
     if (warp == 0) {
-        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
-        tot = warp_sum_f(tot);
-        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        for (int t = 0; t < nt; ++t) {
+            float tot = (lane < 8) ? smem[lane][t] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (lane == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        }
     }
 }
 
-// Project A over concatenated [ns, na] of width 2 * hc_dim
-// Launch: grid(rank, n_tok), block(256)
-__global__ void workspace_proj_a_kernel(const float* __restrict__ ns, const float* __restrict__ na,
-                                        const float* __restrict__ entry_a, float* __restrict__ tmp, int hc_dim,
-                                        int rank) {
+// Multi-token register-tiled WorkspaceEntry Project A over concatenated [ns, na] (nt <= 8)
+// Launch: grid(rank, 1), block(256)
+__global__ void workspace_proj_a_tiled_kernel(const float* __restrict__ ns, const float* __restrict__ na,
+                                              const float* __restrict__ entry_a, float* __restrict__ tmp, int hc_dim,
+                                              int rank, int nt) {
     const int r = blockIdx.x;
-    const int t = blockIdx.y;
     const int tid = threadIdx.x;
-    const float* nsr = ns + (size_t) t * (size_t) hc_dim;
-    const float* nar = na + (size_t) t * (size_t) hc_dim;
     const float* ar = entry_a + (size_t) r * (size_t) (2 * hc_dim);
-    float sum = 0.0f;
-    for (int k = tid; k < hc_dim; k += blockDim.x) {
-        sum += nsr[k] * ar[k] + nar[k] * ar[hc_dim + k];
+    float sum[kTileMaxTok];
+#pragma unroll
+    for (int t = 0; t < kTileMaxTok; ++t) sum[t] = 0.0f;
+
+    const bool vec4 = ((hc_dim & 3) == 0) && (((uintptr_t) ns & 15u) == 0u) &&
+                      (((uintptr_t) na & 15u) == 0u) && (((uintptr_t) ar & 15u) == 0u);
+    if (vec4) {
+        const int n4 = hc_dim >> 2;
+        const float4* a0 = reinterpret_cast<const float4*>(ar);
+        const float4* a1 = reinterpret_cast<const float4*>(ar + hc_dim);
+        const float4* ns4 = reinterpret_cast<const float4*>(ns);
+        const float4* na4 = reinterpret_cast<const float4*>(na);
+        for (int k = tid; k < n4; k += blockDim.x) {
+            const float4 av0 = __ldg(a0 + k);
+            const float4 av1 = __ldg(a1 + k);
+            for (int t = 0; t < nt; ++t) {
+                const float4 sv = ns4[(size_t) t * (size_t) n4 + (size_t) k];
+                const float4 av = na4[(size_t) t * (size_t) n4 + (size_t) k];
+                sum[t] = fmaf(sv.x, av0.x, fmaf(av.x, av1.x, sum[t]));
+                sum[t] = fmaf(sv.y, av0.y, fmaf(av.y, av1.y, sum[t]));
+                sum[t] = fmaf(sv.z, av0.z, fmaf(av.z, av1.z, sum[t]));
+                sum[t] = fmaf(sv.w, av0.w, fmaf(av.w, av1.w, sum[t]));
+            }
+        }
+    } else {
+        for (int k = tid; k < hc_dim; k += blockDim.x) {
+            const float av0 = __ldg(ar + k);
+            const float av1 = __ldg(ar + hc_dim + k);
+            for (int t = 0; t < nt; ++t) {
+                const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) k;
+                sum[t] = fmaf(ns[idx], av0, fmaf(na[idx], av1, sum[t]));
+            }
+        }
     }
-    __shared__ float smem[8];
+
+    __shared__ float smem[8][kTileMaxTok];
     const int lane = tid & 31, warp = tid >> 5;
-    sum = warp_sum_f(sum);
-    if (lane == 0) smem[warp] = sum;
+    for (int t = 0; t < nt; ++t) {
+        const float s = warp_sum_f(sum[t]);
+        if (lane == 0) smem[warp][t] = s;
+    }
     __syncthreads();
     if (warp == 0) {
-        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
-        tot = warp_sum_f(tot);
-        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        for (int t = 0; t < nt; ++t) {
+            float tot = (lane < 8) ? smem[lane][t] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (lane == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        }
     }
 }
 
-// Project B and accumulate into y: y[t, o] += sum_r tmp[t, r] * b_eff[o, r]
-// Launch: grid((out_dim + 255) / 256, n_tok), block(256)
-__global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const float* __restrict__ b_eff,
-                                       float* __restrict__ y, int y_ld, int out_dim, int rank) {
+// Coalesced multi-token Project B and accumulate into y:
+// b_eff_t is stored transposed as [rank, out_dim] row-major -> 100% coalesced across o + reused across nt <= 8 tokens!
+// Launch: grid((out_dim + 255) / 256, 1), block(256)
+__global__ void lora_proj_b_add_tiled_kernel(const float* __restrict__ tmp, const float* __restrict__ b_eff_t,
+                                             float* __restrict__ y, int y_ld, int out_dim, int rank, int nt) {
+    __shared__ float s_tmp[kTileMaxTok * kMaxRank];
+    const int n_tmp = nt * rank;
+    for (int i = threadIdx.x; i < n_tmp; i += blockDim.x) s_tmp[i] = tmp[i];
+    __syncthreads();
+
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = blockIdx.y;
     if (o >= out_dim) return;
-    const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = b_eff + (size_t) o * (size_t) rank;
-    float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
-    y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
+    float acc[kTileMaxTok];
+#pragma unroll
+    for (int t = 0; t < kTileMaxTok; ++t) acc[t] = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        const float w = __ldg(&b_eff_t[(size_t) r * (size_t) out_dim + (size_t) o]);
+        for (int t = 0; t < nt; ++t) {
+            acc[t] = fmaf(s_tmp[t * rank + r], w, acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        y[(size_t) t * (size_t) y_ld + (size_t) o] += acc[t];
+    }
 }
 
-// WorkspaceEntry combine:
-//   s_hat[t, j] = ns[t, j] * rms_a[t, j / n_embd]
-//   delta[t, j] = sum_r tmp[t, r] * entry_b[j, r]
-//   R_out[t, j] = anchor[t, j] + gs_eff[j] * (s_hat - anchor[t, j]) + gm_eff[j] * delta
-// Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
-__global__ void workspace_combine_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
-                                         const float* __restrict__ rms_a, const float* __restrict__ tmp,
-                                         const float* __restrict__ entry_b, const float* __restrict__ gs_eff,
-                                         const float* __restrict__ gm_eff, float* __restrict__ R_out, int n_embd,
-                                         int hc, int hc_dim, int rank) {
+// Coalesced multi-token WorkspaceEntry combine (entry_b_t is [rank, hc_dim] row-major)
+// Launch: grid((hc_dim + 255) / 256, 1), block(256)
+__global__ void workspace_combine_tiled_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
+                                               const float* __restrict__ rms_a, const float* __restrict__ tmp,
+                                               const float* __restrict__ entry_b_t, const float* __restrict__ gs_eff,
+                                               const float* __restrict__ gm_eff, float* __restrict__ R_out, int n_embd,
+                                               int hc, int hc_dim, int rank, int nt) {
+    __shared__ float s_tmp[kTileMaxTok * kMaxRank];
+    const int n_tmp = nt * rank;
+    for (int i = threadIdx.x; i < n_tmp; i += blockDim.x) s_tmp[i] = tmp[i];
+    __syncthreads();
+
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = blockIdx.y;
     if (j >= hc_dim) return;
     const int c = j / n_embd;
-    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
-    const float a = anchor[idx];
-    const float s_hat = ns[idx] * rms_a[(size_t) t * (size_t) hc + (size_t) c];
-    const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = entry_b + (size_t) j * (size_t) rank;
-    float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
-    R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta;
+    const float gsj = __ldg(&gs_eff[j]);
+    const float gmj = __ldg(&gm_eff[j]);
+
+    float delta[kTileMaxTok];
+#pragma unroll
+    for (int t = 0; t < kTileMaxTok; ++t) delta[t] = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        const float w = __ldg(&entry_b_t[(size_t) r * (size_t) hc_dim + (size_t) j]);
+        for (int t = 0; t < nt; ++t) {
+            delta[t] = fmaf(s_tmp[t * rank + r], w, delta[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+        const float a = anchor[idx];
+        const float s_hat = ns[idx] * rms_a[(size_t) t * (size_t) hc + (size_t) c];
+        R_out[idx] = a + gsj * (s_hat - a) + gmj * delta[t];
+    }
 }
 
-// CrossPassMixer combine:
-//   delta[t, j] = sum_r tmp[t, r] * mix_b[j, r]
-//   R_out[t, j] = x[t, j] + dk_eff[j] * x[t, j] + g_eff[j] * delta
-// Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
-__global__ void mixer_combine_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
-                                     const float* __restrict__ mix_b, const float* __restrict__ g_eff,
-                                     const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
-                                     int rank) {
+// Coalesced multi-token CrossPassMixer combine (mix_b_t is [rank, hc_dim] row-major)
+// Launch: grid((hc_dim + 255) / 256, 1), block(256)
+__global__ void mixer_combine_tiled_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
+                                           const float* __restrict__ mix_b_t, const float* __restrict__ g_eff,
+                                           const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
+                                           int rank, int nt) {
+    __shared__ float s_tmp[kTileMaxTok * kMaxRank];
+    const int n_tmp = nt * rank;
+    for (int i = threadIdx.x; i < n_tmp; i += blockDim.x) s_tmp[i] = tmp[i];
+    __syncthreads();
+
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = blockIdx.y;
     if (j >= hc_dim) return;
-    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
-    const float xv = x[idx];
-    const float* tr = tmp + (size_t) t * (size_t) rank;
-    const float* br = mix_b + (size_t) j * (size_t) rank;
-    float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
-    R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
+    const float gj = __ldg(&g_eff[j]);
+    const float dkj = __ldg(&dk_eff[j]);
+
+    float delta[kTileMaxTok];
+#pragma unroll
+    for (int t = 0; t < kTileMaxTok; ++t) delta[t] = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        const float w = __ldg(&mix_b_t[(size_t) r * (size_t) hc_dim + (size_t) j]);
+        for (int t = 0; t < nt; ++t) {
+            delta[t] = fmaf(s_tmp[t * rank + r], w, delta[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+        const float xv = x[idx];
+        R_out[idx] = xv + dkj * xv + gj * delta[t];
+    }
 }
 
 // Elementwise FP16 -> FP32 row pack for cuBLAS prefill LoRA path
@@ -651,10 +784,12 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
             }
         }
     }
-    std::vector<float> b_eff((size_t) out_dim * (size_t) rank);
+    // Store b_eff transposed as [rank, out_dim] row-major (= [out_dim, rank] col-major):
+    // 100% coalesced decode loads + CUBLAS_OP_N (zero transpose) prefill with ZERO extra VRAM!
+    std::vector<float> b_eff((size_t) rank * (size_t) out_dim);
     for (int o = 0; o < out_dim; ++o) {
         for (int r = 0; r < rank; ++r) {
-            b_eff[(size_t) o * (size_t) rank + (size_t) r] =
+            b_eff[(size_t) r * (size_t) out_dim + (size_t) o] =
                 tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
         }
     }
@@ -709,7 +844,13 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         st.we.norm_s_w = st.upload_f32(ns_w->data, err);
         st.we.norm_a_w = st.upload_f32(na_w->data, err);
         st.we.entry_a = st.upload_f32(ea->data, err);
-        st.we.entry_b = st.upload_f32(eb->data, err);
+        std::vector<float> eb_t((size_t) cfg.entry_rank * (size_t) cfg.hc_dim);
+        for (int64_t j = 0; j < cfg.hc_dim; ++j) {
+            for (int r = 0; r < cfg.entry_rank; ++r) {
+                eb_t[(size_t) r * (size_t) cfg.hc_dim + (size_t) j] = eb->data[(size_t) j * (size_t) cfg.entry_rank + (size_t) r];
+            }
+        }
+        st.we.entry_b = st.upload_f32(eb_t, err);
         if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a || !st.we.entry_b) {
             st.reset();
             return false;
@@ -767,7 +908,13 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         auto& mx = st.mixers[(size_t) i];
         mx.norm_w = st.upload_f32(nw->data, err);
         mx.mix_a = st.upload_f32(ma->data, err);
-        mx.mix_b = st.upload_f32(mb->data, err);
+        std::vector<float> mb_t((size_t) cfg.mixer_rank * (size_t) cfg.hc_dim);
+        for (int64_t j = 0; j < cfg.hc_dim; ++j) {
+            for (int r = 0; r < cfg.mixer_rank; ++r) {
+                mb_t[(size_t) r * (size_t) cfg.hc_dim + (size_t) j] = mb->data[(size_t) j * (size_t) cfg.mixer_rank + (size_t) r];
+            }
+        }
+        mx.mix_b = st.upload_f32(mb_t, err);
         if (!mx.norm_w || !mx.mix_a || !mx.mix_b) { st.reset(); return false; }
         mx.g_eff.resize((size_t) extra_p, nullptr);
         mx.dk_eff.resize((size_t) extra_p, nullptr);
@@ -1238,18 +1385,24 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
                         st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank);
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a + hc_dim, 2 * hc_dim,
                         st.d_ws_na, hc_dim, &one, st.d_lora_tmp, rank);
-            // Reuse st.d_ws_na as delta [nt, hc_dim] = tmp @ entry_b^T
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank, st.d_lora_tmp,
+            // entry_b is stored transposed as [rank, hc_dim] row-major (= [hc_dim, rank] col-major -> CUBLAS_OP_N)
+            cublasSgemm(st.blas, CUBLAS_OP_N, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, hc_dim, st.d_lora_tmp,
                         rank, &zero, st.d_ws_na, hc_dim);
             workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim);
         } else {
-            workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
-                st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
-            workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
-                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
+            for (int sub = 0; sub < nt; sub += kTileMaxTok) {
+                const int sn = std::min(kTileMaxTok, nt - sub);
+                workspace_proj_a_tiled_kernel<<<(unsigned) rank, 256, 0, cs>>>(
+                    st.d_ws_ns + (size_t) sub * (size_t) hc_dim, st.d_ws_na + (size_t) sub * (size_t) hc_dim,
+                    st.we.entry_a, st.d_lora_tmp, hc_dim, rank, sn);
+                workspace_combine_tiled_kernel<<<(unsigned) ((hc_dim + 255) / 256), 256, 0, cs>>>(
+                    a_ptr + (size_t) sub * (size_t) hc_dim, st.d_ws_ns + (size_t) sub * (size_t) hc_dim,
+                    st.d_ws_rms + (size_t) sub * (size_t) hc, st.d_lora_tmp, st.we.entry_b,
+                    st.we.gs_eff[(size_t) pass_idx], st.we.gm_eff[(size_t) pass_idx],
+                    o_ptr + (size_t) sub * (size_t) hc_dim, n_embd, hc, hc_dim, rank, sn);
+            }
         }
     }
 }
@@ -1281,16 +1434,20 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
         if (use_blas) {
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
                         hc_dim, &zero, st.d_lora_tmp, rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
+            cublasSgemm(st.blas, CUBLAS_OP_N, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, hc_dim, st.d_lora_tmp, rank,
                         &zero, st.d_ws_na, hc_dim);
             mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
         } else {
-            lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
-                st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
-            mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
-                hc_dim, rank);
+            for (int sub = 0; sub < nt; sub += kTileMaxTok) {
+                const int sn = std::min(kTileMaxTok, nt - sub);
+                lora_proj_a_f32_tiled_kernel<<<(unsigned) rank, 256, 0, cs>>>(
+                    st.d_ws_ns + (size_t) sub * (size_t) hc_dim, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank, sn);
+                mixer_combine_tiled_kernel<<<(unsigned) ((hc_dim + 255) / 256), 256, 0, cs>>>(
+                    x_ptr + (size_t) sub * (size_t) hc_dim, st.d_lora_tmp, mx.mix_b,
+                    mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx],
+                    o_ptr + (size_t) sub * (size_t) hc_dim, hc_dim, rank, sn);
+            }
         }
     }
 }
@@ -1316,13 +1473,16 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
         if (use_blas) {
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
                         &zero, tmp, lp->rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+            cublasSgemm(st.blas, CUBLAS_OP_N, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->out_dim, tmp,
                         lp->rank, &one, yp, y_ld);
         } else {
-            lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                             lp->in_dim, lp->rank);
-            lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            for (int sub = 0; sub < nt; sub += kTileMaxTok) {
+                const int sn = std::min(kTileMaxTok, nt - sub);
+                lora_proj_a_f32_tiled_kernel<<<(unsigned) lp->rank, 256, 0, cs>>>(
+                    xp + (size_t) sub * (size_t) x_ld, x_ld, lp->a, tmp, lp->in_dim, lp->rank, sn);
+                lora_proj_b_add_tiled_kernel<<<(unsigned) ((lp->out_dim + 255) / 256), 256, 0, cs>>>(
+                    tmp, lp->b_eff, yp + (size_t) sub * (size_t) y_ld, y_ld, lp->out_dim, lp->rank, sn);
+            }
         }
     }
 }
@@ -1351,13 +1511,16 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
                                                                                      lp->in_dim, nt);
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
                         st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+            cublasSgemm(st.blas, CUBLAS_OP_N, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->out_dim, tmp,
                         lp->rank, &one, yp, y_ld);
         } else {
-            lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                             lp->in_dim, lp->rank);
-            lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            for (int sub = 0; sub < nt; sub += kTileMaxTok) {
+                const int sn = std::min(kTileMaxTok, nt - sub);
+                lora_proj_a_f16_tiled_kernel<<<(unsigned) lp->rank, 256, 0, cs>>>(
+                    xp + (size_t) sub * (size_t) x_ld, x_ld, lp->a, tmp, lp->in_dim, lp->rank, sn);
+                lora_proj_b_add_tiled_kernel<<<(unsigned) ((lp->out_dim + 255) / 256), 256, 0, cs>>>(
+                    tmp, lp->b_eff, yp + (size_t) sub * (size_t) y_ld, y_ld, lp->out_dim, lp->rank, sn);
+            }
         }
     }
 }

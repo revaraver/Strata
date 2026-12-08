@@ -5860,8 +5860,8 @@ int main(int argc, char** argv) {
     // Dynamic drafter VRAM reserve: Q2_0 S2 stays at kDrafterMib (1000 MiB); larger native packs (e.g. Q4_0 / IQ4_NL:
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
     if (!o.loop_adapter.empty()) {
-        if (o.batch > 0) {
-            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
+        if (o.batch > 0 && multi_gpu) {
+            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 with multi-GPU layer split yet\n");
             return 2;
         }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
@@ -6821,6 +6821,35 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
+        if (strata::kernels::loop_adapter().loaded() && !profile.empty()) {
+            const char* lw_env = std::getenv("STRATA_LOOP_PROFILE_WEIGHT");
+            const bool do_lw = (lw_env == nullptr || lw_env[0] != '0');
+            if (do_lw) {
+                const auto& la = strata::kernels::loop_adapter();
+                const double t_mult = (double) la.num_passes;
+                std::vector<std::pair<double, size_t>> scored(profile.size());
+                for (size_t r = 0; r < profile.size(); ++r) {
+                    const int32_t lay = profile[r].first;
+                    const bool in_core = (lay >= la.core_start && lay < la.core_end);
+                    scored[r] = {(in_core ? t_mult : 1.0) * std::pow((double) (r + 1), -1.05), r};
+                }
+                std::stable_sort(scored.begin(), scored.end(),
+                                 [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::vector<std::pair<int32_t, int32_t>> reranked;
+                reranked.reserve(profile.size());
+                size_t core_before = 0, core_after = 0;
+                const size_t probe_n = std::min<size_t>(profile.size(), 11382);
+                for (size_t i = 0; i < profile.size(); ++i) {
+                    if (i < probe_n && profile[i].first >= la.core_start && profile[i].first < la.core_end) ++core_before;
+                    const auto& pr = profile[scored[i].second];
+                    if (i < probe_n && pr.first >= la.core_start && pr.first < la.core_end) ++core_after;
+                    reranked.push_back(pr);
+                }
+                profile.swap(reranked);
+                std::fprintf(stderr, "strata generate: loop profile weight (T=%d core=[%d,%d)): top-%zu core experts %zu -> %zu\n",
+                             la.num_passes, la.core_start, la.core_end, probe_n, core_before, core_after);
+            }
+        }
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.

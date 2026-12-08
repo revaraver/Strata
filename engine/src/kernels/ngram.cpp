@@ -22,6 +22,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -280,6 +281,8 @@ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
+    uint8_t* ram_buf = nullptr;           // [local_ext] VirtualAlloc multi-threaded ReadFile buffer (replaces slow VirtualLock)
+    uint64_t ram_buf_bytes = 0;
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
     mutable uint64_t bytes_read = 0;
@@ -466,28 +469,98 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
-        // Windows has no mlock: the platform helper raises the process's minimum working set and
-        // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
-        // falls back to touching the pages, i.e. plain mmap behaviour, with a warning - same as POSIX.
-        // A table that is more than half of the RAM leaves the rest of the process little (the locked pages cannot be
-        // paged out): say so, and go on (recommend, never force).
-        MEMORYSTATUSEX ms;
-        ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
-            std::fprintf(stderr, "strata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
-                         (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
-        const strata::platform::LockResult lr =
-            strata::platform::lock_resident((void*) impl_->data, need);
-        if (lr.ok && lr.locked_bytes >= need) {
-            impl_->locked = true;
-        } else {
-            // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
-            if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
-            std::fprintf(stderr, "strata: PLE table lock failed (%s): touching its pages instead\n",
-                         lr.note.c_str());
-            volatile uint8_t sink = 0;
-            for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
-            (void) sink;
+        // [local_ext] Fast multi-threaded ReadFile (through OS file cache, no FILE_FLAG_SEQUENTIAL_SCAN so Windows
+        // keeps 26.8 GiB warm in Standby RAM across restarts) into VirtualAlloc RAM, replacing slow VirtualLock.
+        const char* fast_env = std::getenv("STRATA_PLE_FAST_RAM");
+        const bool use_fast_ram = (fast_env == nullptr || fast_env[0] != '0');
+        bool fast_loaded = false;
+        if (use_fast_ram && need > 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint64_t table_offset = impl_->file->data_start() + t->offset;
+            uint8_t* buf = static_cast<uint8_t*>(VirtualAlloc(nullptr, (SIZE_T) need, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (buf != nullptr) {
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, gguf_path.c_str(), -1, nullptr, 0);
+                std::vector<wchar_t> wpath((size_t) std::max(0, wlen));
+                if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, gguf_path.c_str(), -1, wpath.data(), wlen);
+                constexpr uint64_t kChunk = 16ull << 20;
+                const uint64_t n_chunks = (need + kChunk - 1) / kChunk;
+                const unsigned n_threads = std::max(1u, std::min(12u, std::thread::hardware_concurrency()));
+                std::atomic<uint64_t> next_chunk{0};
+                std::atomic<bool> ok{wlen > 0};
+                auto worker = [&]() {
+                    HANDLE h = CreateFileW(wpath.data(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING, 0, nullptr);
+                    if (h == INVALID_HANDLE_VALUE) { ok.store(false, std::memory_order_release); return; }
+                    for (;;) {
+                        if (!ok.load(std::memory_order_acquire)) break;
+                        const uint64_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                        if (ci >= n_chunks) break;
+                        const uint64_t rel = ci * kChunk;
+                        const uint64_t len = std::min(kChunk, need - rel);
+                        LARGE_INTEGER li{};
+                        li.QuadPart = (LONGLONG) (table_offset + rel);
+                        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+                            ok.store(false, std::memory_order_release);
+                            break;
+                        }
+                        uint64_t done = 0;
+                        while (done < len) {
+                            DWORD ask = (DWORD) std::min<uint64_t>(len - done, 16ull << 20);
+                            DWORD got = 0;
+                            if (!ReadFile(h, buf + rel + done, ask, &got, nullptr) || got == 0) {
+                                ok.store(false, std::memory_order_release);
+                                break;
+                            }
+                            done += got;
+                        }
+                    }
+                    CloseHandle(h);
+                };
+                std::vector<std::thread> pool;
+                pool.reserve(n_threads);
+                for (unsigned ti = 0; ti < n_threads; ++ti) pool.emplace_back(worker);
+                for (auto& th : pool) th.join();
+                if (ok.load(std::memory_order_acquire)) {
+                    delete impl_->file;
+                    impl_->file = nullptr;
+                    impl_->ram_buf = buf;
+                    impl_->ram_buf_bytes = need;
+                    impl_->data = buf;
+                    impl_->faulted = true;
+                    impl_->locked = false;
+                    fast_loaded = true;
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    std::fprintf(stderr, "strata: PLE table loaded into RAM (VirtualAlloc %u-thread cached read): %.1f GiB in %.2f s (%.2f GiB/s)\n",
+                                 n_threads, (double) need / (1ull << 30), sec,
+                                 sec > 0.001 ? ((double) need / (1ull << 30)) / sec : 0.0);
+                } else {
+                    VirtualFree(buf, 0, MEM_RELEASE);
+                    std::fprintf(stderr, "strata: PLE VirtualAlloc fast read failed; falling back to mmap + VirtualLock\n");
+                }
+            } else {
+                std::fprintf(stderr, "strata: PLE VirtualAlloc(%.1f GiB) failed (err=%lu); falling back to mmap + VirtualLock\n",
+                             (double) need / (1ull << 30), (unsigned long) GetLastError());
+            }
+        }
+        if (!fast_loaded) {
+            MEMORYSTATUSEX ms;
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
+                std::fprintf(stderr, "strata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
+                             (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
+            const strata::platform::LockResult lr =
+                strata::platform::lock_resident((void*) impl_->data, need);
+            if (lr.ok && lr.locked_bytes >= need) {
+                impl_->locked = true;
+            } else {
+                if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
+                std::fprintf(stderr, "strata: PLE table lock failed (%s): touching its pages instead\n",
+                             lr.note.c_str());
+                volatile uint8_t sink = 0;
+                for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
+                (void) sink;
+            }
         }
 #else
         const uint64_t page = 4096;
@@ -567,7 +640,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -590,6 +663,13 @@ void PleTable::close() {
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
+#if defined(_WIN32)
+    if (impl_->ram_buf != nullptr) {
+        VirtualFree(impl_->ram_buf, 0, MEM_RELEASE);
+        impl_->ram_buf = nullptr;
+        impl_->ram_buf_bytes = 0;
+    }
+#endif
     impl_->data = nullptr;
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
@@ -647,7 +727,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -905,7 +985,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
